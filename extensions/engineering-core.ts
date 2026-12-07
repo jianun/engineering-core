@@ -40,6 +40,10 @@ export default function(pi: ExtensionAPI) {
     const ok=await api.setModel(selected);
     return text(out(r)+(ok?'\nModel switch accepted by SDK; set thinking manually.':'\nModel switch rejected by SDK.'));
   }});
+  pi.registerTool({name:'environment_status',label:'Environment status',description:'Check the configured persistent environment; does not start or stop it.',parameters:Type.Object({}),async execute(_id,_params,signal,_update,ctx){
+    const r=await pi.exec(cli,['--project',ctx.cwd,'env','status'],{signal});
+    return {content:[{type:'text',text:r.stdout+'\n'+r.stderr}],details:{code:r.code}};
+  }});
   pi.registerTool({name:'project_context',label:'Project context',description:'Resolve engineering roots',parameters:Type.Object({}),async execute(_id,_params,_signal,_update,ctx){
     const r=await pi.exec(cli,['--project',ctx.cwd,'context']);
     return text(out(r),{exitCode:r.code});

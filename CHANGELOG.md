@@ -68,3 +68,13 @@
 ## 1.3.5.1 candidate
 
 External ordered routing rules, capability matching, inventory filtering, bounded caller-driven escalation and optional approved Pi model switch. See docs/V1.3.5.1.md.
+
+## 1.3.6 candidate
+
+Managed Tmux mailbox runner, nested task argv validation, validate/doctor, global and project AGENTS.md templates and non-overwriting installer. See docs/V1.3.6.md for limitations.
+
+## 1.3.6.1 candidate
+- Source-position configuration diagnostics and managed background runner. See docs/V1.3.6.1.md.
+
+## 1.3.7 persistent environments
+See docs/V1.3.7.md. Prefer direct Docker for cheap setup; use persistent Docker for expensive setup. Tmux is optional. Check readiness before tasks, restart after setup changes, and avoid overlapping manual builds. Never trust or start an environment without user approval.

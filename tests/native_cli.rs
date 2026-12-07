@@ -44,3 +44,18 @@ fn routing_policy_fails_closed() {
     assert!(!run("unknown").status.success());
     fs::remove_file(p).unwrap();
 }
+
+#[test]
+fn validation_reports_source_lines() {
+    let root = std::env::temp_dir().join(format!("eng-test-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join(".pi")).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap().success());
+    fs::write(root.join(".pi/engineering.json"), "{\n\"runtime\":{\"type\":\"runner\",\n\"shared_dir\":\"~/mailbox\",\n\"workdir\":\"~/project\"}}\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_eng")).current_dir(&root).args(["validate", "--format", "json"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v["valid"], false);
+    assert_eq!(v["diagnostics"][0]["line"], 3);
+    assert_eq!(v["diagnostics"][1]["line"], 4);
+    fs::remove_dir_all(root).unwrap();
+}
