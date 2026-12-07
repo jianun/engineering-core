@@ -1,0 +1,5 @@
+# Beta.2 — cooperative Docker cancellation
+
+The controller resolves the immutable container ID and assigns a unique remote directory to each command. A Bash wrapper launches the command in a new session, watches a cancellation marker, escalates TERM to KILL, and writes a stopped marker only after checking the process group. The controller records remote metadata before spawning docker exec. Cancellation probes have bounded local waits. Missing acknowledgement results in uncertain state; resource reuse remains blocked by the registry.
+
+Requirements: Linux container, Bash, GNU timeout, setsid, writable /tmp, Docker CLI. The container must be trusted. The remote directory is intentionally retained as a tombstone; do not remove it while a delayed exec could still start. No automatic cleanup or crash recovery is implemented. Processes escaping the session are not tracked. Container inspect itself is not bounded. A PID/group reuse race remains possible. The wrapper is cooperative, not a sandbox. Foreground timeout alone may not stop descendants; missing acknowledgement blocks reuse. No real Docker or Rust compilation was performed in this environment.

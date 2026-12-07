@@ -1,0 +1,58 @@
+{
+  "allowed_providers": [
+    "github-copilot"
+  ],
+  "models": [
+    {
+      "provider": "github-copilot",
+      "model": "REPLACE_FAST",
+      "tier": "fast",
+      "thinking": "low",
+      "enabled": false,
+      "context_tokens": 0,
+      "tools": false
+    },
+    {
+      "provider": "github-copilot",
+      "model": "REPLACE_BALANCED",
+      "tier": "balanced",
+      "thinking": "medium",
+      "enabled": false,
+      "context_tokens": 0,
+      "tools": false
+    },
+    {
+      "provider": "github-copilot",
+      "model": "REPLACE_DEEP",
+      "tier": "deep",
+      "thinking": "high",
+      "enabled": false,
+      "context_tokens": 0,
+      "tools": false
+    }
+  ],
+  "default_tier": "balanced",
+  "max_failures": 3,
+  "rules": [
+    {
+      "name": "concurrency",
+      "tags": [
+        "concurrency",
+        "lifecycle",
+        "deadlock"
+      ],
+      "tier": "deep"
+    },
+    {
+      "name": "simple-work",
+      "roles": [
+        "docs",
+        "test"
+      ],
+      "risks": [
+        "low"
+      ],
+      "tier": "fast"
+    }
+  ]
+}

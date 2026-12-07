@@ -1,0 +1,1 @@
+{"name":"example","workspace":".","build_root":"build","runtime":{"type":"host"},"tasks":{"build":[["cmake","-S",".","-B","build"],["cmake","--build","build"]],"test":[["ctest","--test-dir","build","--output-on-failure"]]},"timeout_seconds":900}

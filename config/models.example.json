@@ -1,0 +1,8 @@
+{
+  "allowed_providers": ["github-copilot"],
+  "models": {
+    "fast": {"provider":"github-copilot","model":"REPLACE_FAST","thinking":"low","enabled":false},
+    "balanced": {"provider":"github-copilot","model":"REPLACE_BALANCED","thinking":"medium","enabled":false},
+    "deep": {"provider":"github-copilot","model":"REPLACE_DEEP","thinking":"high","enabled":false}
+  }
+}
