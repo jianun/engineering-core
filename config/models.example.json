@@ -1,8 +1,25 @@
 {
-  "allowed_providers": ["github-copilot"],
+  "allowed_providers": [
+    "github-copilot"
+  ],
   "models": {
-    "fast": {"provider":"github-copilot","model":"REPLACE_FAST","thinking":"low","enabled":false},
-    "balanced": {"provider":"github-copilot","model":"REPLACE_BALANCED","thinking":"medium","enabled":false},
-    "deep": {"provider":"github-copilot","model":"REPLACE_DEEP","thinking":"high","enabled":false}
+    "fast": {
+      "provider": "github-copilot",
+      "model": "claude-haiku-5.5",
+      "thinking": "low",
+      "enabled": true
+    },
+    "balanced": {
+      "provider": "github-copilot",
+      "model": "claude-sonnet-5.5",
+      "thinking": "medium",
+      "enabled": true
+    },
+    "deep": {
+      "provider": "github-copilot",
+      "model": "claude-opus-5.5",
+      "thinking": "high",
+      "enabled": true
+    }
   }
 }
