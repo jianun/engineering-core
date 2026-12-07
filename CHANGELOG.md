@@ -9,6 +9,7 @@
 - Run selectors `latest` and unique 8+ hex prefixes, scoped to the current project; `list` is project-scoped by default (`--all`, `--running`, `--failed`, `--passed`). Nanosecond creation ordering fixes same-second `latest` ambiguity.
 - Projects outside Git are supported (bounded by HOME).
 - `eng agents status|diff|install|upgrade` manages versioned AGENTS blocks without touching unrelated text.
+- Pi extension: `task_start` no longer requires `task_wait`. The extension watches background runs (footer progress, picks up runs already running at session start) and posts the result with the log tail into the conversation when they finish; prompt guidance tells the model to end its turn after starting a build. `task_wait` is for explicit waits only (default 60 s); `engineering_task` is documented as blocking.
 - Pi extension: injects an `engineering_core` system-prompt section each turn (project, environment readiness, tasks, trust state, workflow policy); new `engineering_init` and `task_list` tools; selectors in task tools; cancel binds approval to the resolved full ID; default policy paths from `eng setup`; current `@earendil-works/pi-coding-agent` and `typebox` imports.
 ## 1.3.1 prototype
 - Failed runs return the log tail; new `log` command and `task_log` tool.

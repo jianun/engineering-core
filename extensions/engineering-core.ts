@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Engineering Core Pi adapter. The Rust `eng` CLI is authoritative for configuration,
@@ -20,7 +20,8 @@ type EngContext = {
 };
 
 const WORKFLOW = `Workflow (classify the request first; classification never authorizes mutation by itself):
-- implement / debug / refactor / test: understand the relevant code, state a short plan (request review first for concurrency, lifecycle, protocol or security changes), edit only within the request, then verify with the configured tasks: engineering_task build (and test when configured), or task_start + task_wait for long builds. Read the log on failure; at most 3 repair attempts, then stop and report.
+- implement / debug / refactor / test: understand the relevant code, state a short plan (request review first for concurrency, lifecycle, protocol or security changes), edit only within the request, then verify with the configured tasks. Read the log on failure; at most 3 repair attempts, then stop and report.
+- Builds: use task_start. It returns immediately; the extension watches the run and posts its result into the conversation when it finishes. After task_start, tell the engineer the run ID and END YOUR TURN; do not call task_wait or poll task_status unless the engineer explicitly asks you to wait. engineering_task blocks Pi until the task ends: use it only for tasks known to take well under a minute.
 - review / design / explain / docs: read-only by default; no builds unless asked.
 - Never run configured build/test commands through bash. Never run \`eng trust\`, \`eng env attach\`, Docker lifecycle commands or SDK initialization yourself; ask the engineer.
 - A result counts only for the current code: any edit after a build invalidates it. A build script passing does not prove tests ran unless a test task ran.
@@ -28,19 +29,82 @@ const WORKFLOW = `Workflow (classify the request first; classification never aut
 
 export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------- context cache
-  // Configuration context is cached by config mtime; live readiness is refreshed each turn.
-  let cache: { cwd: string; mtime: number; ctx?: EngContext; error?: string } | undefined;
+  // Context (including live readiness) is resolved fresh for each turn; it is cheap.
   async function engContext(cwd: string, signal?: AbortSignal): Promise<{ ctx?: EngContext; error?: string }> {
     const r = await pi.exec(cli, ['--project', cwd, 'context'], { signal }).catch((e: unknown) => ({ code: 127, stdout: '', stderr: String(e) }));
     if (r.code !== 0) return { error: (r.stderr || r.stdout).trim() };
     try { return { ctx: JSON.parse(r.stdout) as EngContext }; } catch { return { error: 'eng context returned invalid JSON' }; }
   }
-  async function current(cwd: string, signal?: AbortSignal) {
-    const res = await engContext(cwd, signal);
-    const cfg = res.ctx ? join(res.ctx.module, '.pi/engineering.json') : '';
-    cache = { cwd, mtime: cfg && existsSync(cfg) ? statSync(cfg).mtimeMs : 0, ...res };
-    return res;
+  const current = (cwd: string, signal?: AbortSignal) => engContext(cwd, signal);
+
+  // ---------------------------------------------------------------- background run watcher
+  // task_start returns at once; this watcher polls the CLI (read-only) and posts the
+  // result into the conversation, so Pi is never blocked waiting for a build.
+  type UiCtx = { hasUI: boolean; ui: { setStatus(key: string, text: string | undefined): void; notify(message: string, type?: 'info' | 'warning' | 'error'): void } };
+  type Watched = { id: string; task: string; cwd: string; since: number };
+  const watched = new Map<string, Watched>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let polling = false;
+  let uiCtx: UiCtx | undefined;
+  const ACTIVE = ['queued', 'running', 'cancelling'];
+  const age = (ms: number) => { const s = Math.floor(ms / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`; };
+  function render() {
+    if (!uiCtx?.hasUI) return;
+    const items = [...watched.values()].map(w => `⏳ ${w.task} ${w.id.slice(0, 8)} ${age(Date.now() - w.since)}`);
+    uiCtx.ui.setStatus('engineering-core', items.length ? items.join('  ') : undefined);
   }
+  async function poll() {
+    if (polling) return;
+    polling = true;
+    try {
+      for (const w of [...watched.values()]) {
+        const r = await pi.exec(cli, ['--project', w.cwd, 'status', w.id, '--tail', '40', '--format', 'json']).catch(() => undefined);
+        if (!r || r.code !== 0) continue;
+        const [first, ...log] = r.stdout.split('\n');
+        let s: { status?: string; exit_code?: number; created?: number };
+        try { s = JSON.parse(first); } catch { continue; }
+        if (ACTIVE.includes(s.status ?? '')) continue;
+        watched.delete(w.id);
+        const ok = s.status === 'passed';
+        const verdict = ok ? 'PASSED' : s.status === 'failed' ? `FAILED (exit ${s.exit_code})` : (s.status ?? 'unknown').toUpperCase();
+        if (uiCtx?.hasUI) uiCtx.ui.notify(`${w.task} ${w.id.slice(0, 8)}: ${verdict}`, ok ? 'info' : 'error');
+        const tail = log.join('\n').trim();
+        pi.sendMessage({
+          customType: 'engineering-core-run',
+          display: true,
+          content: `Background task "${w.task}" (run ${w.id}) finished: ${verdict}.` +
+            (tail ? `\nLast log lines:\n${tail.slice(-6000)}` : '') +
+            `\nReport this result to the engineer. Do not start repairs or re-run anything unless the engineer's current request already asks for it.`,
+          details: { run_id: w.id, task: w.task, status: s.status, exit_code: s.exit_code },
+        }, { deliverAs: 'followUp', triggerTurn: true });
+      }
+    } finally {
+      polling = false;
+      render();
+      if (!watched.size && timer) { clearInterval(timer); timer = undefined; }
+    }
+  }
+  function watch(id: string, task: string, cwd: string, ctx: UiCtx, since = Date.now()) {
+    if (!/^[0-9a-f]{32}$/.test(id)) return;
+    uiCtx = ctx;
+    watched.set(id, { id, task, cwd, since });
+    render();
+    if (!timer) { timer = setInterval(() => { void poll(); }, 5000); timer.unref?.(); }
+  }
+  // Pick up runs that were started before this session (or before /reload).
+  pi.on('session_start', async (_event, ctx) => {
+    const r = await pi.exec(cli, ['--project', ctx.cwd, 'list', '--running', '--format', 'json']).catch(() => undefined);
+    if (!r || r.code !== 0) return;
+    try {
+      for (const s of JSON.parse(r.stdout) as Array<{ id: string; task: string; created?: number }>) watch(s.id, s.task, ctx.cwd, ctx, (s.created ?? Date.now() / 1000) * 1000);
+    } catch { /* not a configured project: nothing to watch */ }
+  });
+  pi.on('session_shutdown', async () => {
+    if (timer) clearInterval(timer);
+    timer = undefined;
+    uiCtx?.ui.setStatus('engineering-core', undefined);
+    watched.clear();
+  });
 
   function section(res: { ctx?: EngContext; error?: string }): string | undefined {
     if (res.error) {
@@ -130,19 +194,21 @@ export default function (pi: ExtensionAPI) {
     if(dry.code!==0) return text(out(dry),{exitCode:dry.code});
     if(!ctx.hasUI||!await ctx.ui.confirm('Write engineering configuration',dry.stdout.trim())) return text('Not approved');
     const r=await pi.exec(cli,[...a,'--yes'],{signal});
-    cache=undefined;
     return text(out(r)+'\nThe engineer must review `eng preview build` and run `eng trust` before tasks can run.',{exitCode:r.code});
   }});
 
   // ---------------------------------------------------------------- tasks
-  pi.registerTool({name:'engineering_task',label:'Engineering task',description:'Run a configured build, test or lint task in the foreground with human approval. On failure the result includes the end of the log and a run ID for task_log.',parameters:Type.Object({task:Type.Union([Type.Literal('build'),Type.Literal('test'),Type.Literal('lint')])}),async execute(_id,params,signal,_update,ctx){
+  pi.registerTool({name:'engineering_task',label:'Engineering task',description:'Run a configured build, test or lint task in the FOREGROUND with human approval; Pi is blocked until it ends. Use only for tasks that take well under a minute; prefer task_start. On failure the result includes the end of the log and a run ID for task_log.',parameters:Type.Object({task:Type.Union([Type.Literal('build'),Type.Literal('test'),Type.Literal('lint')])}),async execute(_id,params,signal,_update,ctx){
     const a=await approve('Engineering task',params.task,signal,ctx); if(a.error) return a.error;
     const r=await pi.exec(cli,['--project',ctx.cwd,'run',params.task,'--expected-digest',a.digest,'--tail','60'],{signal});
     return text(out(r),{exitCode:r.code});
   }});
-  pi.registerTool({name:'task_start',label:'Start task',description:'Start an approved configured task in the background. Returns its state; if the project or shared environment is busy or the start fails, the error is reported immediately. Follow with task_wait or task_status.',parameters:Type.Object({task:Type.String({pattern:TASK})}),async execute(_id,params,signal,_update,ctx){
+  pi.registerTool({name:'task_start',label:'Start task',description:'Start an approved configured task in the background and return immediately. The extension watches it and posts the result into the conversation when it finishes, so tell the engineer the run ID and end your turn; do not call task_wait unless asked to wait. If the project or shared environment is busy or the start fails, the error is reported immediately.',parameters:Type.Object({task:Type.String({pattern:TASK})}),async execute(_id,params,signal,_update,ctx){
     const a=await approve('Start task',params.task,signal,ctx); if(a.error) return a.error;
     const r=await pi.exec(cli,['--project',ctx.cwd,'start',params.task,'--expected-digest',a.digest],{signal});
+    let id='';
+    try { id=JSON.parse(r.stdout.split('\n')[0]).id ?? ''; } catch { id=''; /* start failed: reported below */ }
+    if(r.code===0 && id){ watch(id,params.task,ctx.cwd,ctx); return text(`Started ${params.task} as run ${id}. It runs in the background; its result will be posted here when it finishes (footer shows progress).`,{exitCode:0,run_id:id}); }
     return text(out(r),{exitCode:r.code});
   }});
   pi.registerTool({name:'task_list',label:'Task history',description:'Recent runs of this project (newest first)',parameters:Type.Object({limit:Type.Optional(Type.Integer({minimum:1,maximum:50})),status:Type.Optional(Type.Union(['running','failed','passed'].map(x=>Type.Literal(x))))}),async execute(_id,params,signal,_update,ctx){
@@ -154,8 +220,8 @@ export default function (pi: ExtensionAPI) {
     const r=await pi.exec(cli,['--project',ctx.cwd,'status',params.run_id,'--tail','20'],{signal});
     return text(out(r),{exitCode:r.code});
   }});
-  pi.registerTool({name:'task_wait',label:'Task wait',description:'Wait for a task to finish (default 120 s, max 600 s). Exit code 3 means it is still running: call again. A failed run includes the end of its log.',parameters:Type.Object({run_id:Type.String({pattern:RUN}),timeout_seconds:Type.Optional(Type.Integer({minimum:1,maximum:600}))}),async execute(_id,params,signal,_update,ctx){
-    const r=await pi.exec(cli,['--project',ctx.cwd,'wait',params.run_id,'--tail','60','--timeout',String(params.timeout_seconds??120)],{signal});
+  pi.registerTool({name:'task_wait',label:'Task wait',description:'Block Pi until a task finishes (default 60 s, max 600 s). Only use when the engineer explicitly asks to wait; background runs are reported automatically. Exit code 3 means still running. A failed run includes the end of its log.',parameters:Type.Object({run_id:Type.String({pattern:RUN}),timeout_seconds:Type.Optional(Type.Integer({minimum:1,maximum:600}))}),async execute(_id,params,signal,_update,ctx){
+    const r=await pi.exec(cli,['--project',ctx.cwd,'wait',params.run_id,'--tail','60','--timeout',String(params.timeout_seconds??60)],{signal});
     return text(out(r),{exitCode:r.code});
   }});
   pi.registerTool({name:'task_cancel',label:'Task cancel',description:'Request cancellation of a task with human approval. Unconfirmed termination retains a blocking state.',parameters:Type.Object({run_id:Type.String({pattern:RUN})}),async execute(_id,params,signal,_update,ctx){
