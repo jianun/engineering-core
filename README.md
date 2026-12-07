@@ -1,4 +1,6 @@
-# Engineering Core 1.3.5 — development candidate
+# Engineering Core 1.4.0 — development candidate
+
+**Quick start (1.4):** `eng setup` → `eng env attach NAME` (once per SDK environment) → `eng init` (once per module) → `eng trust` → `pi`. See [1.4.0 getting started](docs/V1.4.0.md) and the [design specification](docs/Engineering-Core-v1.4-Design.md).
 Native Rust migration preview. Unix only. Python is not invoked by the CLI or Pi adapter. Legacy sources are reference only.
 
 Build: `cargo test && cargo build --release`. Put target/release on PATH, or set ENG_BIN to the absolute binary path for Pi. Use `eng context`, `eng preview build`, inspect configuration and scripts, `eng trust`, `eng plan build`, `eng start build`, `eng status ID`, `eng wait ID`, `eng cancel ID`, `eng log ID`.

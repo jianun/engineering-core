@@ -1,0 +1,13 @@
+{
+  "name": "soa-proxy",
+  "workspace": ".",
+  "build_root": "build",
+  "runtime": {
+    "type": "tmux",
+    "target": "phoenix:1.1",
+    "shared_dir": "/absolute/host/path/to/private-mailbox",
+    "workdir": "/absolute/container/path/to/soa-proxy"
+  },
+  "tasks": {"build": [["./soa_proxy_unit_test.sh"]]},
+  "timeout_seconds": 1800
+}

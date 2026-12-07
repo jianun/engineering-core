@@ -1,84 +1,790 @@
 //! Native Unix task engine. Uncertain orphan work blocks reuse until inspected.
+use crate::{
+    context::{self, Context as Project},
+    runtime, trust,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{fs::{self, File, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, OpenOptionsExt}, process::CommandExt}}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant}};
-use crate::{context::{self, Context as Project}, runtime, trust};
-fn root() -> Result<PathBuf> { Ok(PathBuf::from(std::env::var_os("HOME").context("HOME missing")?).join(".local/state/engineering-core/native-runs")) }
-fn mkdir(p: &Path) -> Result<()> { fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?; Ok(()) }
-fn dir(id: &str) -> Result<PathBuf> { if id.len()!=32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { bail!("Invalid run ID"); } Ok(root()?.join(id)) }
-fn save(p: &Path, s: &Value) -> Result<()> { let tmp=p.join(format!("state.{}",uuid::Uuid::new_v4().simple())); let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?; f.write_all(&serde_json::to_vec(s)?)?; f.sync_all()?; fs::rename(tmp,p.join("state.json"))?; File::open(p)?.sync_all()?; Ok(()) }
-fn raw(id: &str) -> Result<Value> { Ok(serde_json::from_slice(&fs::read(dir(id)?.join("state.json"))?)?) }
-fn identity(pid: u32) -> Option<String> { if pid==0 { return None; } if cfg!(target_os="linux") { let s=fs::read_to_string(format!("/proc/{pid}/stat")).ok()?; let mut f=s.rsplit_once(')')?.1.split_whitespace(); if f.next()?=="Z" { return None; } Some(f.nth(18)?.to_owned()) } else { let o=Command::new("ps").args(["-p", &pid.to_string(), "-o", "lstart="]).output().ok()?; if !o.status.success() { return None; } Some(String::from_utf8(o.stdout).ok()?.trim().to_owned()) } }
-fn active(s:&Value)->bool { matches!(s["status"].as_str(),Some("queued"|"running"|"cancelling")) }
-fn state(id:&str)->Result<Value>{ let mut s=raw(id)?; if active(&s) && (s["identity"].as_str().is_none() || identity(s["pid"].as_u64().unwrap_or(0) as u32).as_deref()!=s["identity"].as_str()) { s["status"]=json!("abandoned"); } Ok(s) }
-fn all()->Result<Vec<Value>> { let r=root()?; mkdir(&r)?; let mut rows=Vec::new(); for e in fs::read_dir(r)? { let e=e?; if e.path().join("state.json").is_file() { rows.push(state(&e.file_name().to_string_lossy())?); } } rows.sort_by_key(|s| std::cmp::Reverse(s["created"].as_u64().unwrap_or(0))); Ok(rows) }
-fn locks(c:&Project)->Result<Vec<File>> { let base=root()?.parent().unwrap().join("locks"); mkdir(&base)?; let shared=c.data.mailbox().map(|(s,_)|PathBuf::from(s).canonicalize()).transpose()?; let mut keys=vec![&c.module,&c.build]; if let Some(ref k)=shared {keys.push(k);} keys.sort(); keys.dedup(); let mut files=Vec::new(); for k in keys { let f=OpenOptions::new().create(true).append(true).mode(0o600).open(base.join(context::digest(k.to_str().context("non UTF-8 path")?.as_bytes())))?; if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0 { bail!("Project or build root is busy"); } files.push(f); } Ok(files) }
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+fn root() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("HOME").context("HOME missing")?)
+            .join(".local/state/engineering-core/native-runs"),
+    )
+}
+fn mkdir(p: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)?;
+    Ok(())
+}
+fn dir(id: &str) -> Result<PathBuf> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        bail!("Invalid run ID");
+    }
+    Ok(root()?.join(id))
+}
+fn save(p: &Path, s: &Value) -> Result<()> {
+    let tmp = p.join(format!("state.{}", uuid::Uuid::new_v4().simple()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&serde_json::to_vec(s)?)?;
+    f.sync_all()?;
+    fs::rename(tmp, p.join("state.json"))?;
+    File::open(p)?.sync_all()?;
+    Ok(())
+}
+fn raw(id: &str) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(
+        dir(id)?.join("state.json"),
+    )?)?)
+}
+fn identity(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    if cfg!(target_os = "linux") {
+        let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut f = s.rsplit_once(')')?.1.split_whitespace();
+        if f.next()? == "Z" {
+            return None;
+        }
+        Some(f.nth(18)?.to_owned())
+    } else {
+        let o = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        Some(String::from_utf8(o.stdout).ok()?.trim().to_owned())
+    }
+}
+fn active(s: &Value) -> bool {
+    matches!(
+        s["status"].as_str(),
+        Some("queued" | "running" | "cancelling")
+    )
+}
+fn state(id: &str) -> Result<Value> {
+    let mut s = raw(id)?;
+    if active(&s)
+        && (s["identity"].as_str().is_none()
+            || identity(s["pid"].as_u64().unwrap_or(0) as u32).as_deref() != s["identity"].as_str())
+    {
+        s["status"] = json!("abandoned");
+    }
+    Ok(s)
+}
+fn all() -> Result<Vec<Value>> {
+    let r = root()?;
+    mkdir(&r)?;
+    let mut rows = Vec::new();
+    for e in fs::read_dir(r)? {
+        let e = e?;
+        if e.path().join("state.json").is_file() {
+            rows.push(state(&e.file_name().to_string_lossy())?);
+        }
+    }
+    rows.sort_by_key(|s| {
+        std::cmp::Reverse((
+            s["created_ns"].as_u64().unwrap_or(
+                s["created"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000_000),
+            ),
+            s["id"].as_str().unwrap_or("").to_owned(),
+        ))
+    });
+    Ok(rows)
+}
+fn locks(c: &Project) -> Result<Vec<File>> {
+    let base = root()?.parent().unwrap().join("locks");
+    mkdir(&base)?;
+    let shared = c
+        .data
+        .mailbox()
+        .map(|(s, _)| PathBuf::from(s).canonicalize())
+        .transpose()?;
+    let mut keys: Vec<String> = vec![
+        c.module.to_str().context("non UTF-8 path")?.to_owned(),
+        c.build.to_str().context("non UTF-8 path")?.to_owned(),
+    ];
+    if let Some(ref k) = shared {
+        keys.push(k.to_str().context("non UTF-8 path")?.to_owned());
+    } // One registered environment is one contention domain, whatever the module or mailbox path.
+    if let Some(r) = &c.resource_id {
+        keys.push(format!("environment-resource:{r}"));
+    }
+    keys.sort();
+    keys.dedup();
+    let mut files = Vec::new();
+    for k in keys {
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(base.join(context::digest(k.as_bytes())))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            bail!("Project, build root or shared environment is busy");
+        }
+        files.push(f);
+    }
+    Ok(files)
+}
 // A signal handler only sets an atomic flag; cleanup runs in normal control flow.
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-extern "C" fn interrupt(_: libc::c_int) { INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed); }
+extern "C" fn interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 fn install_signals() -> Result<()> {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = interrupt as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 { return Err(std::io::Error::last_os_error().into()); }
+            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
         }
     }
     Ok(())
 }
-fn cancelled(p: &Path) -> bool { INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) || p.join("cancel").exists() }
-fn group_alive(pid:u32)->bool { let r=unsafe{libc::kill(-(pid as i32),0)}; r==0 || std::io::Error::last_os_error().raw_os_error()!=Some(libc::ESRCH) }
-fn signal_group(pid:u32,sig:i32){ unsafe{libc::kill(-(pid as i32),sig); } }
+fn cancelled(p: &Path) -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) || p.join("cancel").exists()
+}
+fn group_alive(pid: u32) -> bool {
+    let r = unsafe { libc::kill(-(pid as i32), 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+fn signal_group(pid: u32, sig: i32) {
+    unsafe {
+        libc::kill(-(pid as i32), sig);
+    }
+}
 // Keep the direct child unreaped during escalation to reserve its PID.
-fn stop(child:&mut std::process::Child)->bool {
-    let pid=child.id(); signal_group(pid,libc::SIGTERM);
+fn stop(child: &mut std::process::Child) -> bool {
+    let pid = child.id();
+    signal_group(pid, libc::SIGTERM);
     thread::sleep(Duration::from_secs(2));
-    signal_group(pid,libc::SIGKILL);
-    let end=Instant::now()+Duration::from_secs(3);
-    while Instant::now()<end { let _=child.try_wait(); if !group_alive(pid){return true;} thread::sleep(Duration::from_millis(50)); }
+    signal_group(pid, libc::SIGKILL);
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        let _ = child.try_wait();
+        if !group_alive(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     false
 }
-fn tmux_task_channel(c:&Project)->Value { match c.data.mailbox() { Some((s,_))=>json!(fs::canonicalize(s).unwrap_or_else(|_|PathBuf::from(s))),_=>Value::Null } }
-fn initial(c:&Project,name:&str,id:&str)->Result<Value>{ Ok(json!({"id":id,"task":name,"project":c.module,"build":c.build,"status":"queued","channel":tmux_task_channel(c),"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),"log":dir(id)?.join("output.log"),"pid":std::process::id(),"identity":identity(std::process::id())})) }
-fn verify(c:&Project,expected:&str)->Result<()> { trust::check(c)?; if c.digest!=expected {bail!("Approved digest changed");} Ok(()) }
-fn execute_inner(c:&Project,name:&str,id:&str,expected:&str)->Result<i32>{ let p=dir(id)?; let _locks=locks(c)?; verify(c,expected)?; for s in all()? { if s["id"]!=id && (s["project"]==json!(c.module)||s["build"]==json!(c.build)||(!tmux_task_channel(c).is_null() && s["channel"]==tmux_task_channel(c))) && (s["status"]=="abandoned"||s["status"]=="uncertain") { bail!("Unresolved run {}; inspect before reuse",s["id"]); } } let cmds=runtime::commands(c,name)?; let r=runtime::runtime(c)?; let docker=matches!(&c.data.runtime,crate::config::RuntimeConfig::Docker{..}); let mut s=raw(id)?; s["status"]=json!("running"); s["pid"]=json!(std::process::id()); s["identity"]=json!(identity(std::process::id())); save(&p,&s)?; let mut log=OpenOptions::new().create(true).append(true).mode(0o600).open(p.join("output.log"))?; if c.data.mailbox().is_some() {
-    s["child"]=json!({"tmux_dispatch_intent":true}); save(&p,&s)?;
-    let (status,code)=crate::tmux_task::execute(c,&cmds,id,&mut log,||cancelled(&p))?;
-    s["status"]=json!(status); s["exit_code"]=json!(code); if status!="uncertain" {s["child"]=Value::Null;} save(&p,&s)?; return Ok(code);
-} let start=Instant::now(); let budget=Duration::from_secs(c.data.timeout_seconds); let mut result=("passed",0); for argv in cmds { if cancelled(&p){result=("cancelled",130);break;} let left=budget.saturating_sub(start.elapsed()); if left.is_zero(){result=("timeout",124);break;} let mut a=r.wrap(&argv,left.as_secs().max(1))?; let remote=match &c.data.runtime { crate::config::RuntimeConfig::Docker{container,..}=>Some(crate::docker_task::Remote::new(container)?), _=>None }; if let Some(ref remote)=remote { a=remote.wrap(a); s["remote"]=json!({"container":remote.container,"path":remote.path}); } writeln!(log,"$ {:?}",a)?; let mut cmd=Command::new(&a[0]); cmd.args(&a[1..]).current_dir(&c.module).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0); s["child"]=json!({"starting":true}); save(&p,&s)?; let mut child=match cmd.spawn(){Ok(child)=>child,Err(e)=>{s["child"]=Value::Null;save(&p,&s)?;return Err(e.into());}}; s["child"]=json!({"pid":child.id(),"identity":identity(child.id())}); if let Err(e)=save(&p,&s){stop(&mut child);return Err(e);} loop { let cancelled=cancelled(&p); if cancelled || start.elapsed()>=budget+if docker{Duration::from_secs(10)}else{Duration::ZERO} { s["status"]=json!("cancelling"); let _=save(&p,&s); let remote_stopped=remote.as_ref().map(|r|r.cancel()).unwrap_or(true); let stopped=stop(&mut child); result=if !remote_stopped||!stopped {("uncertain",2)}else if cancelled{("cancelled",130)}else{("timeout",124)}; break; } if let Some(exit)=child.try_wait()? { if group_alive(child.id()) || remote.as_ref().is_some_and(|r|!r.confirmed()) { result=("uncertain",2); } else if !exit.success(){result=("failed",exit.code().unwrap_or(1));} break; } thread::sleep(Duration::from_millis(100)); } if result.0!="passed"{break;} s["child"]=Value::Null; s["remote"]=Value::Null; save(&p,&s)?; } s["status"]=json!(result.0); s["exit_code"]=json!(result.1); if result.0!="uncertain"{s["child"]=Value::Null;} save(&p,&s)?; Ok(result.1) }
+fn tmux_task_channel(c: &Project) -> Value {
+    match c.data.mailbox() {
+        Some((s, _)) => json!(fs::canonicalize(s).unwrap_or_else(|_| PathBuf::from(s))),
+        _ => Value::Null,
+    }
+}
+fn initial(c: &Project, name: &str, id: &str) -> Result<Value> {
+    Ok(
+        json!({"id":id,"task":name,"project":c.module,"build":c.build,"status":"queued","channel":tmux_task_channel(c),"environment":c.environment,"resource_id":c.resource_id,"digest":c.digest,"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),"created_ns":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64,"log":dir(id)?.join("output.log"),"pid":std::process::id(),"identity":identity(std::process::id())}),
+    )
+}
+fn verify(c: &Project, expected: &str) -> Result<()> {
+    trust::check(c)?;
+    if c.digest != expected {
+        bail!("Approved digest changed");
+    }
+    Ok(())
+}
+fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i32> {
+    let p = dir(id)?;
+    let _locks = locks(c)?;
+    verify(c, expected)?;
+    for s in all()? {
+        if s["id"] != id
+            && (s["project"] == json!(c.module)
+                || s["build"] == json!(c.build)
+                || (!tmux_task_channel(c).is_null() && s["channel"] == tmux_task_channel(c))
+                || (c.resource_id.is_some() && s["resource_id"] == json!(c.resource_id)))
+            && (s["status"] == "abandoned" || s["status"] == "uncertain")
+        {
+            bail!("Unresolved run {}; inspect before reuse", s["id"]);
+        }
+    }
+    let cmds = runtime::commands(c, name)?;
+    let r = runtime::runtime(c)?;
+    let docker = matches!(&c.data.runtime, crate::config::RuntimeConfig::Docker { .. });
+    let mut s = raw(id)?;
+    s["status"] = json!("running");
+    s["pid"] = json!(std::process::id());
+    s["identity"] = json!(identity(std::process::id()));
+    save(&p, &s)?;
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(p.join("output.log"))?;
+    if c.data.mailbox().is_some() {
+        s["child"] = json!({"tmux_dispatch_intent":true});
+        save(&p, &s)?;
+        let (status, code) = crate::tmux_task::execute(c, &cmds, id, &mut log, || cancelled(&p))?;
+        s["status"] = json!(status);
+        s["exit_code"] = json!(code);
+        if status != "uncertain" {
+            s["child"] = Value::Null;
+        }
+        save(&p, &s)?;
+        return Ok(code);
+    }
+    let start = Instant::now();
+    let budget = Duration::from_secs(c.data.timeout_seconds);
+    let mut result = ("passed", 0);
+    for argv in cmds {
+        if cancelled(&p) {
+            result = ("cancelled", 130);
+            break;
+        }
+        let left = budget.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            result = ("timeout", 124);
+            break;
+        }
+        let mut a = r.wrap(&argv, left.as_secs().max(1))?;
+        let remote = match &c.data.runtime {
+            crate::config::RuntimeConfig::Docker { container, .. } => {
+                Some(crate::docker_task::Remote::new(container)?)
+            }
+            _ => None,
+        };
+        if let Some(ref remote) = remote {
+            a = remote.wrap(a);
+            s["remote"] = json!({"container":remote.container,"path":remote.path});
+        }
+        writeln!(log, "$ {:?}", a)?;
+        let mut cmd = Command::new(&a[0]);
+        cmd.args(&a[1..])
+            .current_dir(&c.module)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .process_group(0);
+        s["child"] = json!({"starting":true});
+        save(&p, &s)?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                s["child"] = Value::Null;
+                save(&p, &s)?;
+                return Err(e.into());
+            }
+        };
+        s["child"] = json!({"pid":child.id(),"identity":identity(child.id())});
+        if let Err(e) = save(&p, &s) {
+            stop(&mut child);
+            return Err(e);
+        }
+        loop {
+            let cancelled = cancelled(&p);
+            if cancelled
+                || start.elapsed()
+                    >= budget
+                        + if docker {
+                            Duration::from_secs(10)
+                        } else {
+                            Duration::ZERO
+                        }
+            {
+                s["status"] = json!("cancelling");
+                let _ = save(&p, &s);
+                let remote_stopped = remote.as_ref().map(|r| r.cancel()).unwrap_or(true);
+                let stopped = stop(&mut child);
+                result = if !remote_stopped || !stopped {
+                    ("uncertain", 2)
+                } else if cancelled {
+                    ("cancelled", 130)
+                } else {
+                    ("timeout", 124)
+                };
+                break;
+            }
+            if let Some(exit) = child.try_wait()? {
+                if group_alive(child.id()) || remote.as_ref().is_some_and(|r| !r.confirmed()) {
+                    result = ("uncertain", 2);
+                } else if !exit.success() {
+                    result = ("failed", exit.code().unwrap_or(1));
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if result.0 != "passed" {
+            break;
+        }
+        s["child"] = Value::Null;
+        s["remote"] = Value::Null;
+        save(&p, &s)?;
+    }
+    s["status"] = json!(result.0);
+    s["exit_code"] = json!(result.1);
+    if result.0 != "uncertain" {
+        s["child"] = Value::Null;
+    }
+    save(&p, &s)?;
+    Ok(result.1)
+}
 // Persist failure while the worker is still alive. A recorded child means
 // termination is not proven, so retain a blocking uncertain state.
-fn execute(c:&Project,name:&str,id:&str,expected:&str)->Result<i32> {
-    let result=install_signals().and_then(|_| execute_inner(c,name,id,expected));
-    if let Err(ref error)=result { record_failure(id,error); }
+fn execute(c: &Project, name: &str, id: &str, expected: &str) -> Result<i32> {
+    let result = install_signals().and_then(|_| execute_inner(c, name, id, expected));
+    if let Err(ref error) = result {
+        record_failure(id, error);
+    }
     result
 }
-fn record_failure(id:&str,error:&anyhow::Error) {
-    if let (Ok(p),Ok(mut s))=(dir(id),raw(id)) {
+fn record_failure(id: &str, error: &anyhow::Error) {
+    if let (Ok(p), Ok(mut s)) = (dir(id), raw(id)) {
         if active(&s) {
-            s["status"]=json!(if s["child"].is_null(){"failed"}else{"uncertain"});
-            s["exit_code"]=json!(2); s["error"]=json!(error.to_string());
-            if let Err(e)=save(&p,&s){eprintln!("Unable to persist failure: {e:#}");}
+            s["status"] = json!(if s["child"].is_null() {
+                "failed"
+            } else {
+                "uncertain"
+            });
+            s["exit_code"] = json!(2);
+            s["error"] = json!(error.to_string());
+            if let Err(e) = save(&p, &s) {
+                eprintln!("Unable to persist failure: {e:#}");
+            }
         }
     }
 }
 // Conservative recovery: only a remote acknowledgement or a record with no
 // spawn intent can be resolved automatically. Never signal an unverified PID.
-fn recover(id:&str)->Result<Value> {
-    let p=dir(id)?;
-    let f=OpenOptions::new().create(true).append(true).mode(0o600).open(p.join("recovery.lock"))?;
-    if unsafe {libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)} != 0 {bail!("Recovery busy");}
-    let mut s=state(id)?;
-    if raw(id)?["status"]=="queued" {bail!("Queued handshake requires manual investigation");}
-    if s["status"]!="abandoned" && s["status"]!="uncertain" {bail!("Run is not recoverable");}
+fn recover(id: &str) -> Result<Value> {
+    let p = dir(id)?;
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(p.join("recovery.lock"))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("Recovery busy");
+    }
+    let mut s = state(id)?;
+    if raw(id)?["status"] == "queued" {
+        bail!("Queued handshake requires manual investigation");
+    }
+    if s["status"] != "abandoned" && s["status"] != "uncertain" {
+        bail!("Run is not recoverable");
+    }
     // A live worker may still be persisting state. Do not race it.
-    if identity(s["pid"].as_u64().unwrap_or(0) as u32).as_deref()==s["identity"].as_str() && s["identity"].is_string() {bail!("Worker still alive");}
+    if identity(s["pid"].as_u64().unwrap_or(0) as u32).as_deref() == s["identity"].as_str()
+        && s["identity"].is_string()
+    {
+        bail!("Worker still alive");
+    }
     if !s["child"].is_null() || !s["remote"].is_null() {
         bail!("Unconfirmed process or remote work: retain blocking state; manual investigation required");
     }
-    s["status"]=json!("recovered"); s["exit_code"]=json!(2); s["recovery"]=json!("No recorded spawn intent"); save(&p,&s)?; Ok(s)
+    s["status"] = json!("recovered");
+    s["exit_code"] = json!(2);
+    s["recovery"] = json!("No recorded spawn intent");
+    save(&p, &s)?;
+    Ok(s)
 }
-fn emit(s:&Value,tail:usize)->Result<()> { println!("{}",serde_json::to_string(s)?); if tail>0 { if let Some(p)=s["log"].as_str(){if let Ok(mut f)=File::open(p){let n=f.metadata()?.len(); f.seek(SeekFrom::Start(n.saturating_sub(65536)))?; let mut b=Vec::new(); f.take(65536).read_to_end(&mut b)?; let text=String::from_utf8_lossy(&b); let lines:Vec<_>=text.lines().collect(); for l in &lines[lines.len().saturating_sub(tail.min(500))..]{println!("{l}");}}}} Ok(()) }
-fn opt<'a>(args:&'a[String],key:&str)->Option<&'a str>{args.windows(2).find(|w|w[0]==key).map(|w|w[1].as_str())}
-pub fn dispatch(action:&str,project:&Path,args:&[String])->Result<i32>{ let name=args.first().map(String::as_str).unwrap_or(""); let tail=opt(args,"--tail").map(str::parse::<usize>).transpose()?.unwrap_or(if action=="log"{80}else{0}); match action { "recover"=>{emit(&recover(name)?,0)?;Ok(0)}, "list"=>{let limit=opt(args,"--limit").map(str::parse::<usize>).transpose()?.unwrap_or(20); println!("{}",serde_json::to_string(&all()?.into_iter().take(limit).collect::<Vec<_>>())?);Ok(0)}, "status"|"log"=>{emit(&state(name)?,tail)?;Ok(0)}, "cancel"=>{let s=state(name)?;if active(&s){File::create(dir(name)?.join("cancel"))?;}else if s["status"]=="abandoned"||s["status"]=="uncertain"{bail!("Manual recovery required; no unverified PID will be signalled");} emit(&s,0)?;Ok(0)}, "wait"=>{let start=Instant::now();let timeout=opt(args,"--timeout").map(str::parse::<u64>).transpose()?;loop{let s=state(name)?;if !active(&s){emit(&s,tail)?;return Ok(s["exit_code"].as_i64().unwrap_or(1) as i32);}if timeout.is_some_and(|t|start.elapsed().as_secs()>=t){emit(&s,tail)?;return Ok(3);}thread::sleep(Duration::from_millis(100));}}, "run"|"start"|"worker"=>{let c=context::load(project)?;let expected=opt(args,"--expected-digest").unwrap_or(&c.digest);verify(&c,expected)?;runtime::commands(&c,name)?; if action=="worker"{let id=opt(args,"--run-id").context("missing run ID")?;let p=dir(id)?;for _ in 0..100{if p.join("ready").exists(){break;}thread::sleep(Duration::from_millis(50));}if !p.join("ready").exists(){bail!("worker handshake failed");}let registered=raw(id)?; if registered["pid"]!=json!(std::process::id()) || registered["task"]!=name || registered["project"]!=json!(c.module) || registered["status"]!="queued" { bail!("worker registration mismatch"); } return execute(&c,name,id,expected); } let id=uuid::Uuid::new_v4().simple().to_string();let p=dir(&id)?;mkdir(&p)?;let mut s=initial(&c,name,&id)?;save(&p,&s)?;if action=="start"{let log=File::create(p.join("worker.log"))?;let mut cmd=Command::new(std::env::current_exe()?);cmd.arg("--project").arg(&c.module).args(["worker",name,"--run-id",&id,"--expected-digest",expected]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).process_group(0);let child=match cmd.spawn(){Ok(child)=>child,Err(e)=>{let e=anyhow::Error::from(e);record_failure(&id,&e);return Err(e);}};s["pid"]=json!(child.id());s["identity"]=json!(identity(child.id()));save(&p,&s)?;File::create(p.join("ready"))?;emit(&s,0)?;Ok(0)}else{let result=execute(&c,name,&id,expected);emit(&state(&id)?,tail)?;result}}, _=>bail!("Unknown task action") } }
+/// Human-readable output when stdout is a terminal (JSON otherwise, or with --format json).
+static HUMAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn human() -> bool {
+    HUMAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn clock(secs: u64) -> String {
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return secs.to_string();
+    }
+    format!(
+        "{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+fn span(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+fn verdict(s: &Value) -> String {
+    let code = s["exit_code"].as_i64();
+    match s["status"].as_str().unwrap_or("?") {
+        "passed" => "PASSED".into(),
+        "failed" => format!("FAILED (exit {})", code.unwrap_or(1)),
+        "running" => "RUNNING".into(),
+        "queued" => "QUEUED".into(),
+        "cancelling" => "CANCELLING".into(),
+        "timeout" => "TIMED OUT".into(),
+        "cancelled" => "CANCELLED".into(),
+        "recovered" => "RECOVERED (not a success)".into(),
+        "uncertain" | "abandoned" => format!(
+            "{} - termination not confirmed; new builds are blocked until checked (eng recover ID)",
+            s["status"].as_str().unwrap_or("").to_uppercase()
+        ),
+        other => other.to_uppercase(),
+    }
+}
+fn summary(s: &Value) -> String {
+    let id = s["id"].as_str().unwrap_or("");
+    let created = s["created"].as_u64().unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let updated = id_dir_mtime(id).unwrap_or(now);
+    let timing = if active(s) {
+        format!(
+            "started {}, running for {}",
+            clock(created),
+            span(now.saturating_sub(created))
+        )
+    } else {
+        format!(
+            "started {}, took {}",
+            clock(created),
+            span(updated.saturating_sub(created))
+        )
+    };
+    let env = s["environment"]
+        .as_str()
+        .map(|e| format!("  (environment {e})"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{}  {}\n  run      {}  ({})\n  time     {}\n  project  {}{}\n  log      {}",
+        s["task"].as_str().unwrap_or("?"),
+        verdict(s),
+        &id[..id.len().min(8)],
+        id,
+        timing,
+        crate::util::tilde(Path::new(s["project"].as_str().unwrap_or(""))),
+        env,
+        s["log"].as_str().unwrap_or("")
+    );
+    if let Some(e) = s["error"].as_str() {
+        out.push_str(&format!("\n  error    {e}"));
+    }
+    out
+}
+fn id_dir_mtime(id: &str) -> Option<u64> {
+    fs::metadata(dir(id).ok()?.join("state.json"))
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+fn emit(s: &Value, tail: usize) -> Result<()> {
+    if human() {
+        println!("{}", summary(s));
+        if tail > 0 {
+            println!("  --- last {} log lines ---", tail.min(500));
+        }
+    } else {
+        println!("{}", serde_json::to_string(s)?);
+    }
+    if tail > 0 {
+        if let Some(p) = s["log"].as_str() {
+            if let Ok(mut f) = File::open(p) {
+                let n = f.metadata()?.len();
+                f.seek(SeekFrom::Start(n.saturating_sub(65536)))?;
+                let mut b = Vec::new();
+                f.take(65536).read_to_end(&mut b)?;
+                let text = String::from_utf8_lossy(&b);
+                let lines: Vec<_> = text.lines().collect();
+                for l in &lines[lines.len().saturating_sub(tail.min(500))..] {
+                    println!("{l}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
+}
+/// Current project's module path, if the caller is inside a configured project.
+fn scope(project: &Path) -> Option<Value> {
+    context::locate(project).ok().map(|(_, m, _)| json!(m))
+}
+/// Resolve a full ID, `latest` (current project) or a unique lowercase hex prefix (>= 8).
+fn select(project: &Path, sel: &str) -> Result<String> {
+    if sel.len() == 32 {
+        dir(sel)?;
+        return Ok(sel.to_owned());
+    }
+    let scope = scope(project);
+    let rows: Vec<Value> = all()?
+        .into_iter()
+        .filter(|s| scope.as_ref().is_none_or(|m| &s["project"] == m))
+        .collect();
+    if sel == "latest" {
+        return rows
+            .first()
+            .and_then(|s| s["id"].as_str())
+            .map(str::to_owned)
+            .context("No runs for this project");
+    }
+    if sel.len() < 8
+        || !sel
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        bail!("Invalid run selector {sel:?}: use a full ID, 'latest' or a lowercase hex prefix of at least 8 characters");
+    }
+    let hits: Vec<&str> = rows
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .filter(|id| id.starts_with(sel))
+        .collect();
+    match hits.len() {
+        1 => Ok(hits[0].to_owned()),
+        0 => bail!(
+            "No run matches {sel}{}",
+            if scope.is_some() {
+                " in this project"
+            } else {
+                ""
+            }
+        ),
+        _ => bail!("Ambiguous run prefix {sel}: {}", hits.join(", ")),
+    }
+}
+pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
+    // Machine clients (Pi, scripts) get JSON because their stdout is a pipe.
+    HUMAN.store(
+        action != "worker"
+            && crate::util::opt(args, "--format") != Some("json")
+            && unsafe { libc::isatty(1) } == 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let selected;
+    let name = match action {
+        "status" | "log" | "cancel" | "wait" | "recover" => {
+            selected = select(
+                project,
+                args.first()
+                    .map(String::as_str)
+                    .filter(|a| !a.starts_with("--"))
+                    .unwrap_or("latest"),
+            )?;
+            selected.as_str()
+        }
+        _ => args.first().map(String::as_str).unwrap_or(""),
+    };
+    let tail = opt(args, "--tail")
+        .map(str::parse::<usize>)
+        .transpose()?
+        .unwrap_or(if action == "log" { 80 } else { 0 });
+    match action {
+        "recover" => {
+            emit(&recover(name)?, 0)?;
+            Ok(0)
+        }
+        "list" => {
+            let limit = opt(args, "--limit")
+                .map(str::parse::<usize>)
+                .transpose()?
+                .unwrap_or(20);
+            let scope = if args.iter().any(|a| a == "--all") {
+                None
+            } else {
+                scope(project)
+            };
+            let wanted: Vec<&str> = [
+                ("--running", "running"),
+                ("--failed", "failed"),
+                ("--passed", "passed"),
+            ]
+            .iter()
+            .filter(|(f, _)| args.iter().any(|a| a == f))
+            .map(|x| x.1)
+            .collect();
+            let rows: Vec<Value> = all()?
+                .into_iter()
+                .filter(|s| scope.as_ref().is_none_or(|m| &s["project"] == m))
+                .filter(|s| {
+                    wanted.is_empty() || wanted.contains(&s["status"].as_str().unwrap_or(""))
+                })
+                .take(limit)
+                .collect();
+            if human() {
+                if rows.is_empty() {
+                    println!(
+                        "No runs{}.",
+                        if scope.is_some() {
+                            " for this project (use --all for every project)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                for (i, r) in rows.iter().enumerate() {
+                    if i == 0 {
+                        println!(
+                            "{:<9} {:<10} {:<18} {:<15} PROJECT",
+                            "RUN", "TASK", "STATUS", "STARTED"
+                        );
+                    }
+                    let st = match r["status"].as_str().unwrap_or("?") {
+                        "failed" => {
+                            format!("failed (exit {})", r["exit_code"].as_i64().unwrap_or(1))
+                        }
+                        o => o.to_owned(),
+                    };
+                    println!(
+                        "{:<9} {:<10} {:<18} {:<15} {}",
+                        &r["id"].as_str().unwrap_or("")
+                            [..8.min(r["id"].as_str().unwrap_or("").len())],
+                        r["task"].as_str().unwrap_or("?"),
+                        st,
+                        clock(r["created"].as_u64().unwrap_or(0)),
+                        Path::new(r["project"].as_str().unwrap_or(""))
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    );
+                }
+            } else {
+                println!("{}", serde_json::to_string(&rows)?);
+            }
+            Ok(0)
+        }
+        "status" | "log" => {
+            emit(&state(name)?, tail)?;
+            Ok(0)
+        }
+        "cancel" => {
+            let s = state(name)?;
+            if active(&s) {
+                File::create(dir(name)?.join("cancel"))?;
+            } else if s["status"] == "abandoned" || s["status"] == "uncertain" {
+                bail!("Manual recovery required; no unverified PID will be signalled");
+            }
+            emit(&s, 0)?;
+            Ok(0)
+        }
+        "wait" => {
+            let start = Instant::now();
+            let timeout = opt(args, "--timeout").map(str::parse::<u64>).transpose()?;
+            loop {
+                let s = state(name)?;
+                if !active(&s) {
+                    emit(&s, tail)?;
+                    return Ok(s["exit_code"].as_i64().unwrap_or(1) as i32);
+                }
+                if timeout.is_some_and(|t| start.elapsed().as_secs() >= t) {
+                    emit(&s, tail)?;
+                    return Ok(3);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        "run" | "start" | "worker" => {
+            let c = context::load(project)?;
+            let expected = opt(args, "--expected-digest").unwrap_or(&c.digest);
+            verify(&c, expected)?;
+            runtime::commands(&c, name)?;
+            if action == "worker" {
+                let id = opt(args, "--run-id").context("missing run ID")?;
+                let p = dir(id)?;
+                for _ in 0..100 {
+                    if p.join("ready").exists() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if !p.join("ready").exists() {
+                    bail!("worker handshake failed");
+                }
+                let registered = raw(id)?;
+                if registered["pid"] != json!(std::process::id())
+                    || registered["task"] != name
+                    || registered["project"] != json!(c.module)
+                    || registered["status"] != "queued"
+                {
+                    bail!("worker registration mismatch");
+                }
+                return execute(&c, name, id, expected);
+            }
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let p = dir(&id)?;
+            mkdir(&p)?;
+            let mut s = initial(&c, name, &id)?;
+            save(&p, &s)?;
+            if action == "start" {
+                let log = File::create(p.join("worker.log"))?;
+                let mut cmd = Command::new(std::env::current_exe()?);
+                cmd.arg("--project")
+                    .arg(&c.module)
+                    .args([
+                        "worker",
+                        name,
+                        "--run-id",
+                        &id,
+                        "--expected-digest",
+                        expected,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    .process_group(0);
+                let child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(e) => {
+                        let e = anyhow::Error::from(e);
+                        record_failure(&id, &e);
+                        return Err(e);
+                    }
+                };
+                s["pid"] = json!(child.id());
+                s["identity"] = json!(identity(child.id()));
+                save(&p, &s)?;
+                File::create(p.join("ready"))?;
+                emit(&s, 0)?;
+                Ok(0)
+            } else {
+                let result = execute(&c, name, &id, expected);
+                emit(&state(&id)?, tail)?;
+                result
+            }
+        }
+        _ => bail!("Unknown task action"),
+    }
+}

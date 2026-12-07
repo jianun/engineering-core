@@ -1,4 +1,15 @@
 # Changes
+## 1.4.0 candidate — convention over configuration
+- `eng setup [--dry-run] [--upgrade]`: installs embedded runner scripts, attach helper, Pi extension, model/routing policies and a managed global AGENTS block. Idempotent; install manifest with hashes; user-modified files and symlinks are preserved (upgrade writes `*.eng-new` proposals and backs up replaced files).
+- Shared environment registry (`~/.config/engineering-core/environments/NAME.json`): `eng env attach NAME` discovers the container and bind mount, stages the runner into the mailbox, and verifies a challenge-response handshake from the initialized SDK shell before publishing the profile. `env register|list|show|status|logs|stop|remove`; external environments are never started, restarted or re-initialized by eng.
+- Projects reference an environment with `"environment": "NAME"`; the module path is mapped below the runtime root, so several modules share one SDK initialization. All modules of an environment serialize on its resource ID. Approval digest covers the configuration and the profile bytes; container identity is verified before dispatch.
+- `eng init`: read-only discovery (Cargo, CMake, Gradle, Maven, AOSP markers, candidate scripts), auto-selects the single matching environment, writes a minimal `.pi/engineering.json` after confirmation, never overwrites, adds the project AGENTS block.
+- `eng init` in AOSP checkouts also offers root-level scripts whose name matches the module (e.g. `soa-proxy` ~ `soa_proxy_unit_test.sh`); `--build-script` falls back to the AOSP root, and such scripts run from `$ANDROID_BUILD_TOP`.
+- `eng config show|explain` with per-field provenance (file and line, environment profile, default, derived).
+- Run selectors `latest` and unique 8+ hex prefixes, scoped to the current project; `list` is project-scoped by default (`--all`, `--running`, `--failed`, `--passed`). Nanosecond creation ordering fixes same-second `latest` ambiguity.
+- Projects outside Git are supported (bounded by HOME).
+- `eng agents status|diff|install|upgrade` manages versioned AGENTS blocks without touching unrelated text.
+- Pi extension: injects an `engineering_core` system-prompt section each turn (project, environment readiness, tasks, trust state, workflow policy); new `engineering_init` and `task_list` tools; selectors in task tools; cancel binds approval to the resolved full ID; default policy paths from `eng setup`; current `@earendil-works/pi-coding-agent` and `typebox` imports.
 ## 1.3.1 prototype
 - Failed runs return the log tail; new `log` command and `task_log` tool.
 - Approval dialog shows the exact expanded commands (new `plan` command; untrusted or missing tasks fail before prompting).

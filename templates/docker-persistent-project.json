@@ -1,0 +1,7 @@
+{
+  "name": "android-module",
+  "runtime": {"type":"docker","container":"phoenix-sdk","workdir":"/workspace/project"},
+  "execution": {"mode":"persistent","profile":"phoenix-android","setup":"/workspace/setup-android.sh","shared_dir":"/home/user/workspace/.eng-mailbox","runtime_shared_dir":"/workspace/.eng-mailbox","runner_script":"/workspace/tools/engineering-runner.sh"},
+  "tasks":{"build":[["./soa_proxy_unit_test.sh"]]},
+  "timeout_seconds":1800
+}
