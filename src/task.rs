@@ -240,6 +240,8 @@ fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i3
     let docker = matches!(&c.data.runtime, crate::config::RuntimeConfig::Docker { .. });
     let mut s = raw(id)?;
     s["status"] = json!("running");
+    // Source state this run verifies; later edits make its result stale.
+    s["source_fingerprint"] = json!(crate::evidence::fingerprint(c));
     s["pid"] = json!(std::process::id());
     s["identity"] = json!(identity(std::process::id()));
     save(&p, &s)?;
@@ -613,6 +615,25 @@ fn follow(id: &str, tail: usize) -> Result<i32> {
 }
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
+}
+/// `eng evidence [--format json]`: which configured task results cover the current code.
+pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
+    let c = context::load(project)?;
+    let runs: Vec<Value> = all()?.into_iter().filter(|s| s["project"] == json!(c.module)).collect();
+    let e = crate::evidence::evaluate(&c, &runs);
+    if crate::util::json_format(args) || unsafe { libc::isatty(1) } != 1 {
+        println!("{}", serde_json::to_string(&e)?);
+    } else {
+        println!("Verification of the current code: {}", e["verdict"].as_str().unwrap_or("?").to_uppercase().replace('_', " "));
+        if let Some(t) = e["tasks"].as_object() {
+            for (name, r) in t {
+                let run = r["run_id"].as_str().map(|i| format!("  run {}", &i[..i.len().min(8)])).unwrap_or_default();
+                println!("  {name:<10} {:<14}{run}", r["state"].as_str().unwrap_or("?"));
+            }
+        }
+        println!("  ({})", e["note"].as_str().unwrap_or(""));
+    }
+    Ok(0)
 }
 /// Current project's module path, if the caller is inside a configured project.
 fn scope(project: &Path) -> Option<Value> {

@@ -132,7 +132,7 @@ pub fn load(start: &Path) -> Result<Context> {
         bases.push(h);
     }
     bases.dedup();
-    let trust_inputs = crate::inputs::referenced(&bases, &data.all_commands());
+    let trust_inputs = crate::inputs::referenced(&bases, &build, &data.all_commands());
     digest_input.extend_from_slice(&crate::inputs::digest_bytes(&trust_inputs));
     Ok(Context {
         repository: repo,

@@ -24,8 +24,8 @@ const WORKFLOW = `Workflow (classify the request first; classification never aut
 - Builds: use task_start. It returns immediately; the extension watches the run and posts its result into the conversation when it finishes. After task_start, tell the engineer the run ID and END YOUR TURN; do not call task_wait or poll task_status unless the engineer explicitly asks you to wait. engineering_task blocks Pi until the task ends: use it only for tasks known to take well under a minute.
 - review / design / explain / docs: read-only by default; no builds unless asked.
 - Never run configured build/test commands through bash. Never run \`eng trust\`, \`eng env attach\`, Docker lifecycle commands or SDK initialization yourself; ask the engineer.
-- A result counts only for the current code: any edit after a build invalidates it. A build script passing does not prove tests ran unless a test task ran.
-- Final report: what changed, and verification as passed / failed / blocked / not run with run IDs. Never call an uncertain or abandoned run a success, and never retry it automatically.`;
+- A result counts only for the current code: any edit after a build invalidates it. workflow_status tells you which configured tasks cover the current code. A build script passing does not prove tests ran unless a test task ran.
+- Final report after changing code: what changed, then a "Verification" line per configured task taken from workflow_status: verified (run ID) / failed (run ID) / running (run ID) / blocked / not run / stale. Never call an uncertain or abandoned run a success, and never retry it automatically.`;
 
 export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------- context cache
@@ -126,12 +126,56 @@ export default function (pi: ExtensionAPI) {
     ].join('\n');
   }
 
+  // ---------------------------------------------------------------- verification evidence
+  type TaskEvidence = { state: string; run_id?: string; status?: string; exit_code?: number | null };
+  type Evidence = { fingerprint: string | null; verdict: string; tasks: Record<string, TaskEvidence>; note: string };
+  async function evidence(cwd: string, signal?: AbortSignal): Promise<Evidence | undefined> {
+    const r = await pi.exec(cli, ['--project', cwd, 'evidence', '--format', 'json'], { signal }).catch(() => undefined);
+    if (!r || r.code !== 0) return undefined;
+    try { return JSON.parse(r.stdout) as Evidence; } catch { return undefined; }
+  }
+  const describe = (e: Evidence) => Object.entries(e.tasks)
+    .map(([t, v]) => `${t}: ${v.state.replace('_', ' ')}${v.run_id ? ` (run ${v.run_id.slice(0, 8)})` : ''}`).join('; ');
+
+  // Fingerprint of the code when the engineer's request arrived. If the code changed during
+  // the request and no configured build covers the result, remind once before Pi settles.
+  let baseline: string | null | undefined;
+  let reminded = new Set<string>();
+  pi.on('agent_before_settle', async (event, ctx) => {
+    if (baseline === undefined || event.outcome !== 'completed' || reminded.size >= 2) return;
+    if ([...watched.values()].some(w => w.cwd === ctx.cwd)) return; // a build is already pending
+    const e = await evidence(ctx.cwd);
+    if (!e?.fingerprint || e.fingerprint === baseline || reminded.has(e.fingerprint)) return;
+    if (e.verdict !== 'not_verified') return; // verified, failed (already known), running or blocked
+    reminded.add(e.fingerprint);
+    return {
+      entries: [...event.entries, {
+        type: 'custom_message', customType: 'engineering-core-verification', display: true,
+        content: `Engineering Core: the code changed during this request, but no configured build covers the current code (${describe(e)}). ` +
+          'Either start the build now with task_start (then report the run ID and end your turn), or state explicitly in your report that the changes are NOT verified. Do not make further edits because of this reminder.',
+      }],
+      continue: true,
+    };
+  });
+
+  pi.registerTool({name:'workflow_status',label:'Verification status',description:'Which configured build/test results cover the CURRENT code (any edit after a run makes it stale). Use before reporting verification.',parameters:Type.Object({}),async execute(_id,_params,signal,_update,ctx){
+    const e=await evidence(ctx.cwd,signal);
+    if(!e) return text('Verification status unavailable (no Engineering Core configuration here?)',{exitCode:2});
+    return text(`Current code: ${e.verdict.toUpperCase().replace('_',' ')}\n${describe(e)}\n(${e.note})`,{evidence:e});
+  }});
+
   pi.on('before_agent_start', async (event, ctx) => {
     // SAFETY: systemPromptOptions is documented for before_agent_start in Pi 1.8; older SDKs omit it and we return early.
     const opts = (event as unknown as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
-    if (!opts) return;
     const res = await current(ctx.cwd);
-    const s = section(res);
+    const e = res.ctx ? await evidence(ctx.cwd) : undefined;
+    if (event.messageType === 'user') {
+      baseline = e ? e.fingerprint : undefined;
+      reminded = new Set();
+    }
+    if (!opts) return;
+    let s = section(res);
+    if (s && e) s += `\nVerification of the current code: ${e.verdict.replace('_', ' ')} (${describe(e)}).`;
     if (!opts.sections) opts.sections = {};
     if (s) opts.sections['engineering_core'] = s; else delete opts.sections['engineering_core'];
   });

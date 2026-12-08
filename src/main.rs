@@ -6,6 +6,7 @@ mod diagnostic;
 mod discovery;
 mod inputs;
 mod migrate;
+mod evidence;
 mod docker_task;
 mod environment;
 mod model;
@@ -32,6 +33,7 @@ Daily:
   eng env list|status|show|logs|stop [NAME] ; eng env register NAME ... ; eng env remove NAME
   eng migrate [--environment NAME] [--dry-run] [--yes]   convert a v1.3 runtime config to a registered environment
   eng history clean [--keep N] [--all] [--dry-run] [--yes]
+  eng evidence [--format json]                 which build/test results cover the current code
   eng context ; eng config show|explain [--format json] ; eng validate|doctor [--format json]
   eng agents status|diff|install|upgrade [--global] [--dry-run]
   eng route POLICY ROLE RISK ; eng route-advanced POLICY TASK_JSON
@@ -199,6 +201,7 @@ fn run() -> Result<i32> {
         "init" => discovery::init(&project, rest),
         "migrate" => migrate::migrate(&project, rest),
         "history" => task::history(&project, rest),
+        "evidence" => task::evidence(&project, rest),
         "agents" => bootstrap::agents(&project, rest),
         "config" => config_cmd(&project, rest),
         "route-advanced" => {

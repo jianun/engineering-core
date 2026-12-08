@@ -20,34 +20,71 @@ pub struct Input {
     pub sha256: Option<String>,
 }
 
-fn tokens(argv: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = argv.to_vec();
-    let shell = argv
-        .first()
-        .and_then(|a| Path::new(a).file_name())
-        .is_some_and(|n| SHELLS.contains(&n.to_string_lossy().as_ref()));
-    if shell {
-        if let Some(i) = argv.iter().position(|a| a == "-c") {
-            if let Some(script) = argv.get(i + 1) {
-                let words = shlex::split(script)
-                    .unwrap_or_else(|| script.split_whitespace().map(str::to_owned).collect());
-                out.extend(words);
-            }
+const INTERPRETERS: &[&str] = &["bash", "sh", "dash", "zsh", "python", "python3", "perl", "node", "ruby"];
+/// Words after which the next shell word is a command again.
+const SEPARATORS: &[&str] = &["&&", "||", ";", "|", "exec", "then", "do", "else", "time", "nohup", "!"];
+
+fn base(a: &str) -> String {
+    Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+fn is_script_name(t: &str) -> bool {
+    SCRIPT_EXT.iter().any(|e| t.ends_with(e))
+}
+
+/// Words of one command that name a program or script it runs: the executable, the
+/// first operand of an interpreter, and any `*.sh`/`*.py`/... word. Other path-like
+/// arguments (outputs, inputs) are ignored, so build products never become inputs.
+fn executed(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at_command = true;
+    let mut interp_operand = false;
+    for w in words {
+        let w = w.trim_end_matches(';');
+        if SEPARATORS.contains(&w) {
+            at_command = true;
+            interp_operand = false;
+            continue;
+        }
+        if at_command {
+            out.push(w.to_owned());
+            interp_operand = INTERPRETERS.contains(&base(w).as_str());
+            at_command = false;
+            continue;
+        }
+        if interp_operand && !w.starts_with('-') {
+            out.push(w.to_owned());
+            interp_operand = false;
+            continue;
+        }
+        if is_script_name(w) {
+            out.push(w.to_owned());
         }
     }
     out
+}
+
+fn tokens(argv: &[String]) -> Vec<String> {
+    let shell = argv.first().is_some_and(|a| SHELLS.contains(&base(a).as_str()));
+    if shell {
+        if let Some(script) = argv.iter().position(|a| a == "-c").and_then(|i| argv.get(i + 1)) {
+            let words = shlex::split(script)
+                .unwrap_or_else(|| script.split_whitespace().map(str::to_owned).collect());
+            return executed(&words);
+        }
+    }
+    executed(argv)
 }
 
 fn looks_like_file(t: &str) -> bool {
     !t.is_empty()
         && !t.starts_with('-')
         && !t.contains(['$', '=', '*', '?', '\0'])
-        && (t.contains('/') || SCRIPT_EXT.iter().any(|e| t.ends_with(e)))
+        && (t.contains('/') || is_script_name(t))
 }
 
 /// Resolve tokens of every command against `bases` (module first); keep regular files
 /// that lie inside one of the bases.
-pub fn referenced(bases: &[PathBuf], commands: &[Vec<String>]) -> Vec<Input> {
+pub fn referenced(bases: &[PathBuf], exclude: &Path, commands: &[Vec<String>]) -> Vec<Input> {
     let mut found = BTreeSet::new();
     for argv in commands {
         for t in tokens(argv) {
@@ -62,7 +99,7 @@ pub fn referenced(bases: &[PathBuf], commands: &[Vec<String>]) -> Vec<Input> {
             if let Some(p) = candidates.iter().find_map(|c| {
                 c.canonicalize()
                     .ok()
-                    .filter(|p| p.is_file() && bases.iter().any(|b| p.starts_with(b)))
+                    .filter(|p| p.is_file() && !p.starts_with(exclude) && bases.iter().any(|b| p.starts_with(b)))
             }) {
                 found.insert(p);
             }
@@ -124,7 +161,7 @@ mod tests {
             ]),
             s(&["make", "all", "missing.sh", "/etc/passwd"]),
         ];
-        let got: Vec<PathBuf> = referenced(&[m.clone(), root.clone()], &cmds)
+        let got: Vec<PathBuf> = referenced(&[m.clone(), root.clone()], &m.join("build"), &cmds)
             .into_iter()
             .map(|i| i.path)
             .collect();
@@ -137,13 +174,23 @@ mod tests {
             ]
         );
         // Content changes change the digest bytes; no references keep them empty.
-        let before = digest_bytes(&referenced(&[m.clone(), root.clone()], &cmds));
+        let before = digest_bytes(&referenced(&[m.clone(), root.clone()], &m.join("build"), &cmds));
         fs::write(root.join("root_test.sh"), "echo changed").unwrap();
         assert_ne!(
             before,
-            digest_bytes(&referenced(&[m.clone(), root.clone()], &cmds))
+            digest_bytes(&referenced(&[m.clone(), root.clone()], &m.join("build"), &cmds))
         );
-        assert!(digest_bytes(&referenced(&[m.clone()], &[s(&["cargo", "build"])])).is_empty());
+        assert!(digest_bytes(&referenced(&[m.clone()], &m.join("build"), &[s(&["cargo", "build"])])).is_empty());
+        // Outputs and data files named in commands are not inputs, even once they exist.
+        fs::create_dir_all(m.join("build")).unwrap();
+        fs::write(m.join("build/run.sh"), "x").unwrap();
+        fs::write(m.join("data.txt"), "x").unwrap();
+        let outs = vec![
+            s(&["sh", "-c", "mkdir -p build && echo obj > build/a.o && cp data.txt build/"]),
+            s(&["./build/run.sh"]),
+            s(&["cp", "./data.txt", "out/"]),
+        ];
+        assert!(referenced(&[m.clone()], &m.join("build"), &outs).is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 }
