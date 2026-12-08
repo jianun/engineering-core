@@ -87,10 +87,18 @@ fn setup_is_idempotent_and_preserves_user_files() {
     assert!(agents.contains("engineering-core:begin"));
     // Converges: second run changes nothing.
     let second = s.ok(&s.root, &["setup"]);
-    assert!(
-        !second.contains("install ") && !second.contains("append "),
-        "{second}"
-    );
+    // Only the action column counts; the dependency hints legitimately mention
+    // `cargo install` when `eng` is not on PATH (as on CI).
+    let actions: Vec<&str> = second
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("  ")
+                .and_then(|l| l.split_whitespace().next())
+        })
+        .filter(|w| ["install", "append", "upgrade", "proposal", "current"].contains(w))
+        .collect();
+    assert_eq!(actions.len(), 7, "{second}");
+    assert!(actions.iter().all(|a| *a == "current"), "{second}");
     assert_eq!(fs::read_to_string(pi.join("AGENTS.md")).unwrap(), agents);
     // A user-modified asset is never overwritten, even with --upgrade.
     fs::write(cfg.join("models.json"), "{\"mine\":true}").unwrap();
