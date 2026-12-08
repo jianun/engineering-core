@@ -194,6 +194,19 @@ impl Config {
             _ => None,
         }
     }
+    /// Names of all configured tasks (nested `tasks` plus legacy top-level forms).
+    pub fn task_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tasks.keys().cloned().collect();
+        for k in ["build", "test", "lint", "clean"] {
+            if self.extra.contains_key(k) && !names.iter().any(|n| n == k) {
+                names.push(k.into());
+            }
+        }
+        names
+    }
+    pub fn all_commands(&self) -> Vec<Vec<String>> {
+        self.task_names().iter().filter_map(|n| self.commands(n).ok()).flatten().collect()
+    }
     pub fn commands(&self, name: &str) -> Result<Vec<Vec<String>>> {
         let a = if let Some(items) = self.tasks.get(name) {
             items

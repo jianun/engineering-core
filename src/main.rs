@@ -4,6 +4,8 @@ mod config;
 mod context;
 mod diagnostic;
 mod discovery;
+mod inputs;
+mod migrate;
 mod docker_task;
 mod environment;
 mod model;
@@ -26,8 +28,10 @@ Setup (once per machine / environment / module):
   eng preview TASK ; eng trust                 review the exact plan, then approve it
 
 Daily:
-  eng run|start TASK ; eng status|wait|log|cancel|recover ID|PREFIX|latest ; eng list [--all]
+  eng run|start TASK [--follow] ; eng status|wait|log [--follow]|cancel|recover ID|PREFIX|latest ; eng list [--all]
   eng env list|status|show|logs|stop [NAME] ; eng env register NAME ... ; eng env remove NAME
+  eng migrate [--environment NAME] [--dry-run] [--yes]   convert a v1.3 runtime config to a registered environment
+  eng history clean [--keep N] [--all] [--dry-run] [--yes]
   eng context ; eng config show|explain [--format json] ; eng validate|doctor [--format json]
   eng agents status|diff|install|upgrade [--global] [--dry-run]
   eng route POLICY ROLE RISK ; eng route-advanced POLICY TASK_JSON
@@ -37,13 +41,7 @@ Global option: --project PATH (default: current directory).";
 fn context_json(project: &std::path::Path) -> Result<Value> {
     let c = context::load(project)?;
     let mut v = serde_json::to_value(&c)?;
-    let mut tasks: Vec<String> = c.data.tasks.keys().cloned().collect();
-    for k in ["build", "test", "lint", "clean"] {
-        if c.data.extra.contains_key(k) && !tasks.iter().any(|t| t == k) {
-            tasks.push(k.into());
-        }
-    }
-    v["tasks"] = json!(tasks);
+    v["tasks"] = json!(c.data.task_names());
     v["trusted"] = json!(trust::check(&c).is_ok());
     v["runtime"] = json!(match &c.data.runtime {
         config::RuntimeConfig::Host => "host",
@@ -199,6 +197,8 @@ fn run() -> Result<i32> {
         }
         "setup" => bootstrap::setup(rest),
         "init" => discovery::init(&project, rest),
+        "migrate" => migrate::migrate(&project, rest),
+        "history" => task::history(&project, rest),
         "agents" => bootstrap::agents(&project, rest),
         "config" => config_cmd(&project, rest),
         "route-advanced" => {
@@ -280,7 +280,7 @@ fn run() -> Result<i32> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({"digest":c.digest,"argv":commands,"runtime":format!("{:?}",c.data.runtime),"environment":c.environment,"resource_id":c.resource_id,"cwd":c.module,"timeout_seconds":t,"task":name,"trusted":action=="plan","executable":false})
+                    &json!({"digest":c.digest,"argv":commands,"runtime":format!("{:?}",c.data.runtime),"environment":c.environment,"resource_id":c.resource_id,"cwd":c.module,"trust_inputs":c.trust_inputs,"trust_note":"Approval covers this configuration, the environment profile and the files listed in trust_inputs; files those scripts call are not covered.","timeout_seconds":t,"task":name,"trusted":action=="plan","executable":false})
                 )?
             );
             Ok(0)

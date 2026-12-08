@@ -54,6 +54,15 @@ fn normalized(s: &str) -> String {
     s.to_ascii_lowercase().replace('-', "_")
 }
 
+/// Bounded ancestor walk for an AOSP checkout (`.repo` + `build/envsetup.sh`); never scans the tree.
+pub fn aosp_root(module: &Path) -> Option<PathBuf> {
+    module
+        .ancestors()
+        .take(16)
+        .find(|p| p.join(".repo").is_dir() && p.join("build/envsetup.sh").is_file())
+        .map(Path::to_path_buf)
+}
+
 pub fn discover(module: &Path) -> Result<Discovery> {
     let module = module.canonicalize()?;
     let markers = MARKERS
@@ -72,11 +81,7 @@ pub fn discover(module: &Path) -> Result<Discovery> {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| PathBuf::from(s.trim_end()));
     // Bounded ancestor walk for an AOSP checkout; never scans the tree.
-    let aosp_workspace = module
-        .ancestors()
-        .take(16)
-        .find(|p| p.join(".repo").is_dir() && p.join("build/envsetup.sh").is_file())
-        .map(Path::to_path_buf);
+    let aosp_workspace = aosp_root(&module);
     let key = module
         .file_name()
         .map(|n| normalized(&n.to_string_lossy()))

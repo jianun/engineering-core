@@ -21,6 +21,8 @@ pub struct Context {
     /// Contention domain shared by every module using the same environment.
     pub resource_id: Option<String>,
     pub profile_path: Option<PathBuf>,
+    /// Files referenced by task commands whose contents are part of the digest.
+    pub trust_inputs: Vec<crate::inputs::Input>,
     #[serde(skip)]
     pub data: Config,
     #[serde(skip)]
@@ -120,6 +122,18 @@ pub fn load(start: &Path) -> Result<Context> {
         profile_path = Some(path);
         profile = Some(p);
     }
+    // Scripts referenced by the tasks: looked up in the module, the AOSP root and the
+    // environment's host root. Editing one of them invalidates the approval.
+    let mut bases = vec![module.clone()];
+    if let Some(r) = crate::discovery::aosp_root(&module) {
+        bases.push(r);
+    }
+    if let Some(h) = profile.as_ref().and_then(|p: &Profile| Path::new(&p.host_root).canonicalize().ok()) {
+        bases.push(h);
+    }
+    bases.dedup();
+    let trust_inputs = crate::inputs::referenced(&bases, &data.all_commands());
+    digest_input.extend_from_slice(&crate::inputs::digest_bytes(&trust_inputs));
     Ok(Context {
         repository: repo,
         workspace,
@@ -130,6 +144,7 @@ pub fn load(start: &Path) -> Result<Context> {
         environment: data.environment.clone(),
         resource_id,
         profile_path,
+        trust_inputs,
         data,
         profile,
     })

@@ -357,7 +357,11 @@ fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i3
     s["status"] = json!(result.0);
     // Only a program's own exit status is recorded as exit_code; 124/130/2 here are
     // controller outcomes and are carried by status + termination_reason instead.
-    s["exit_code"] = if matches!(result.0, "passed" | "failed") { json!(result.1) } else { Value::Null };
+    s["exit_code"] = if matches!(result.0, "passed" | "failed") {
+        json!(result.1)
+    } else {
+        Value::Null
+    };
     s["termination_reason"] = json!(match result.0 {
         "passed" | "failed" => "exited",
         "timeout" => "timeout",
@@ -375,7 +379,10 @@ fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i3
 fn cli_code(s: &Value) -> i32 {
     match s["status"].as_str() {
         Some("passed") => 0,
-        Some("failed") => s["exit_code"].as_i64().map(|n| n.clamp(1, 255) as i32).unwrap_or(1),
+        Some("failed") => s["exit_code"]
+            .as_i64()
+            .map(|n| n.clamp(1, 255) as i32)
+            .unwrap_or(1),
         Some("timeout") => 124,
         Some("cancelled") => 130,
         _ => 2,
@@ -591,7 +598,11 @@ fn follow(id: &str, tail: usize) -> Result<i32> {
         if !active(&s) {
             drop(out);
             if human() {
-                eprintln!("--- {} {} ---", s["task"].as_str().unwrap_or("?"), verdict(&s));
+                eprintln!(
+                    "--- {} {} ---",
+                    s["task"].as_str().unwrap_or("?"),
+                    verdict(&s)
+                );
             } else {
                 println!("{}", serde_json::to_string(&s)?);
             }
@@ -750,7 +761,13 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
-        "log" if args.iter().any(|a| a == "--follow" || a == "-f") => follow(name, opt(args, "--tail").map(str::parse::<usize>).transpose()?.unwrap_or(20)),
+        "log" if args.iter().any(|a| a == "--follow" || a == "-f") => follow(
+            name,
+            opt(args, "--tail")
+                .map(str::parse::<usize>)
+                .transpose()?
+                .unwrap_or(20),
+        ),
         "status" | "log" => {
             emit(&state(name)?, tail)?;
             Ok(0)
@@ -856,4 +873,120 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
         }
         _ => bail!("Unknown task action"),
     }
+}
+
+/// `eng history clean [--keep N] [--all] [--dry-run] [--yes]`: delete finished runs,
+/// keeping the newest N per project. Active, abandoned and uncertain runs are never
+/// removed. Each candidate is re-checked under a maintenance lock before deletion.
+pub fn history(project: &Path, args: &[String]) -> Result<i32> {
+    if args.first().map(String::as_str) != Some("clean") {
+        bail!("Expected: eng history clean [--keep N] [--all] [--dry-run] [--yes]");
+    }
+    const REMOVABLE: &[&str] = &["passed", "failed", "timeout", "cancelled", "recovered"];
+    let keep = opt(args, "--keep")
+        .map(str::parse::<usize>)
+        .transpose()?
+        .unwrap_or(20);
+    let dry = args.iter().any(|a| a == "--dry-run");
+    let scope = if args.iter().any(|a| a == "--all") {
+        None
+    } else {
+        scope(project)
+    };
+    let base = root()?.parent().context("state root")?.join("locks");
+    mkdir(&base)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(base.join("history-maintenance"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("Another history maintenance is running");
+    }
+    // all() is newest first; keep the first `keep` runs of each project.
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut doomed = Vec::new();
+    for s in all()? {
+        let project_key = s["project"].as_str().unwrap_or("").to_owned();
+        if scope.as_ref().is_some_and(|m| &s["project"] != m) {
+            continue;
+        }
+        let n = seen.entry(project_key).or_insert(0);
+        *n += 1;
+        if *n > keep && REMOVABLE.contains(&s["status"].as_str().unwrap_or("")) {
+            doomed.push(s);
+        }
+    }
+    let size = |p: &Path| -> u64 {
+        fs::read_dir(p)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let bytes: u64 = doomed
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .filter_map(|id| dir(id).ok())
+        .map(|p| size(&p))
+        .sum();
+    println!(
+        "{} finished run(s) to remove ({:.1} MiB), keeping the newest {keep} per project{}.",
+        doomed.len(),
+        bytes as f64 / 1048576.0,
+        if scope.is_some() {
+            " (this project only; --all for every project)"
+        } else {
+            ""
+        }
+    );
+    if dry || doomed.is_empty() {
+        if dry {
+            for s in &doomed {
+                println!(
+                    "  {}  {:<10} {}",
+                    &s["id"].as_str().unwrap_or("")[..8],
+                    s["task"].as_str().unwrap_or(""),
+                    s["status"].as_str().unwrap_or("")
+                );
+            }
+            println!("(dry run: nothing removed)");
+        }
+        return Ok(0);
+    }
+    if !args.iter().any(|a| a == "--yes") {
+        if !crate::util::interactive() {
+            bail!("confirmation required: re-run with --yes (or --dry-run to preview)");
+        }
+        eprint!("Remove them? [y/N] ");
+        let mut a = String::new();
+        std::io::stdin().read_line(&mut a)?;
+        if !a.trim().eq_ignore_ascii_case("y") {
+            println!("Nothing removed.");
+            return Ok(1);
+        }
+    }
+    let mut removed = 0;
+    for s in doomed {
+        let Some(id) = s["id"].as_str() else { continue };
+        // Re-check under the lock: never delete a run that is (again) not terminal.
+        let Ok(now) = state(id) else { continue };
+        if !REMOVABLE.contains(&now["status"].as_str().unwrap_or("")) {
+            continue;
+        }
+        // The runner's mailbox copy of the job, if any, has a result and is inert.
+        if let Some(ch) = now["channel"].as_str() {
+            let job = Path::new(ch).join(id);
+            if job.join("result").exists() || job.join("result.json").exists() {
+                let _ = fs::remove_dir_all(job);
+            }
+        }
+        fs::remove_dir_all(dir(id)?)?;
+        removed += 1;
+    }
+    println!("Removed {removed} run(s).");
+    Ok(0)
 }
