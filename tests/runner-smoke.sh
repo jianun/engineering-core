@@ -29,6 +29,7 @@ expect() { # ID TERMINATION EXIT_CODE
 id() { printf '%032x' "$1"; }
 
 # Exported setup survives; setup ran once for several jobs; real exit status is reported.
+# shellcheck disable=SC2016 # $TEST_SDK must be expanded by the child shell, not here
 for k in 1 2; do submit "$(id $k)" 10 "$gen" "$d" -- bash -c '[[ $TEST_SDK == ready ]] || exit 9; echo success; exit 7'; expect "$(id $k)" exited 7; done
 grep -q success "$d/$(id 1)/build.log"
 [[ $(wc -l < "$d/setup-count") == 1 ]]
