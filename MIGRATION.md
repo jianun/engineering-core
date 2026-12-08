@@ -29,6 +29,7 @@
 - **`exit_code`:** it is `null` for timeouts, cancellations and unconfirmed runs. The CLI exit statuses are unchanged.
 - **Pre-dispatch runner checks:** when the runner is not running or its heartbeat is stale, the run is recorded as `failed`, not `uncertain`, and no longer blocks the environment.
 - **Runner lost mid-run:** if the runner's heartbeat stops during a run, the host reports `runner_lost` within about 15 s instead of waiting for the task timeout.
+- **Busy environment:** `eng start` (and Pi's `task_start`) now queue behind the running task instead of failing; the approval is re-verified when the run starts. `eng run` still fails at once unless `--queue` is given.
 - **`eng list` scope:** it now shows the current project by default; use `--all` for every project.
 - **Selectors:** `status`/`log`/`wait`/`cancel` accept `latest` and ID prefixes of 8 or more characters.
 - **`--format json`:** it now returns the versioned envelope (`schema_version`, `ok`, `data`, `diagnostics`) for every command. Scripts that used `--format json` with `status`, `list`, `wait` or `env status` must read `data`. `validate --format json` also keeps its 1.3 top-level `valid`/`file`/`diagnostics` keys. Output without `--format json` is unchanged.

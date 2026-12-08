@@ -122,7 +122,8 @@ fn all() -> Result<Vec<Value>> {
     });
     Ok(rows)
 }
-fn locks(c: &Project) -> Result<Vec<File>> {
+/// Try to take the project, build-root and environment locks. `None`: another run holds one.
+fn try_locks(c: &Project) -> Result<Option<Vec<File>>> {
     let base = root()?.parent().unwrap().join("locks");
     mkdir(&base)?;
     let shared = c
@@ -150,11 +151,111 @@ fn locks(c: &Project) -> Result<Vec<File>> {
             .mode(0o600)
             .open(base.join(context::digest(k.as_bytes())))?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            bail!("Project, build root or shared environment is busy");
+            return Ok(None);
         }
         files.push(f);
     }
-    Ok(files)
+    Ok(Some(files))
+}
+
+/// Default time a queued run waits for the environment before giving up.
+const QUEUE_DEFAULT_SECS: u64 = 7200;
+fn created_key(s: &Value) -> (u64, String) {
+    (
+        s["created_ns"].as_u64().unwrap_or(
+            s["created"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000),
+        ),
+        s["id"].as_str().unwrap_or("").to_owned(),
+    )
+}
+/// Whether record `s` competes with `c` for the same project, build root or environment.
+fn conflicts(c: &Project, s: &Value) -> bool {
+    s["project"] == json!(c.module)
+        || s["build"] == json!(c.build)
+        || (!tmux_task_channel(c).is_null() && s["channel"] == tmux_task_channel(c))
+        || (c.resource_id.is_some() && s["resource_id"] == json!(c.resource_id))
+}
+/// Unresolved (abandoned/uncertain) work in the same domain blocks reuse. A queued run
+/// whose worker died while waiting never started anything and does not block.
+fn unresolved(c: &Project, id: &str, rows: &[Value]) -> Result<()> {
+    for s in rows {
+        if s["id"] != id
+            && conflicts(c, s)
+            && (s["status"] == "abandoned" || s["status"] == "uncertain")
+            && s["waiting"] != json!(true)
+        {
+            bail!("Unresolved run {}; inspect before reuse", s["id"]);
+        }
+    }
+    Ok(())
+}
+/// Take the locks. With `queue`, a busy environment is waited for in FIFO order: a run
+/// starts only when no older queued run competes with it. Without `queue`, a busy
+/// environment fails at once. `Ok(None)`: cancelled while waiting; nothing was started.
+fn acquire(c: &Project, p: &Path, id: &str, queue: Option<Duration>) -> Result<Option<Vec<File>>> {
+    let began = Instant::now();
+    let mut shown: Option<Value> = None;
+    loop {
+        let rows = all()?;
+        unresolved(c, id, &rows)?;
+        let me = created_key(&raw(id)?);
+        let ahead: Vec<Value> = rows
+            .iter()
+            .filter(|s| {
+                s["id"] != id && s["status"] == "queued" && conflicts(c, s) && created_key(s) < me
+            })
+            .map(|s| s["id"].clone())
+            .collect();
+        if ahead.is_empty() {
+            if let Some(files) = try_locks(c)? {
+                return Ok(Some(files));
+            }
+        }
+        let Some(limit) = queue else {
+            if ahead.is_empty() {
+                bail!("Project, build root or shared environment is busy");
+            }
+            bail!(
+                "Shared environment is busy: {} queued run(s) are ahead",
+                ahead.len()
+            );
+        };
+        if cancelled(p) {
+            return Ok(None);
+        }
+        if began.elapsed() >= limit {
+            let mut s = raw(id)?;
+            s["termination_reason"] = json!("queue_timeout");
+            s["queue"] = Value::Null;
+            s["waiting"] = json!(false);
+            save(p, &s)?;
+            bail!(
+                "Queue timeout: shared environment still busy after {}s; nothing was started",
+                limit.as_secs()
+            );
+        }
+        let blocked_by: Vec<Value> = rows
+            .iter()
+            .filter(|s| {
+                s["id"] != id
+                    && matches!(s["status"].as_str(), Some("running" | "cancelling"))
+                    && conflicts(c, s)
+            })
+            .map(|s| s["id"].clone())
+            .collect();
+        let q = json!({"position": ahead.len() + 1, "ahead": ahead, "blocked_by": blocked_by});
+        if shown.as_ref() != Some(&q) {
+            let mut s = raw(id)?;
+            s["waiting"] = json!(true);
+            s["queue"] = q.clone();
+            save(p, &s)?;
+            shown = Some(q);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 // A signal handler only sets an atomic flag; cleanup runs in normal control flow.
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -220,26 +321,43 @@ fn verify(c: &Project, expected: &str) -> Result<()> {
     }
     Ok(())
 }
-fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i32> {
+fn execute_inner(
+    c0: &Project,
+    name: &str,
+    id: &str,
+    expected: &str,
+    queue: Option<Duration>,
+) -> Result<i32> {
     let p = dir(id)?;
-    let _locks = locks(c)?;
+    let Some(_locks) = acquire(c0, &p, id, queue)? else {
+        // Cancelled while queued: nothing was started.
+        let mut s = raw(id)?;
+        s["status"] = json!("cancelled");
+        s["termination_reason"] = json!("cancelled");
+        s["exit_code"] = Value::Null;
+        s["queue"] = Value::Null;
+        s["waiting"] = json!(false);
+        save(&p, &s)?;
+        return Ok(130);
+    };
+    // A queued run may have waited for hours: re-resolve everything and re-verify the
+    // approval against the configuration, profile and scripts as they are now.
+    let reloaded;
+    let c = if queue.is_some() {
+        reloaded = context::load(&c0.module)?;
+        &reloaded
+    } else {
+        c0
+    };
     verify(c, expected)?;
-    for s in all()? {
-        if s["id"] != id
-            && (s["project"] == json!(c.module)
-                || s["build"] == json!(c.build)
-                || (!tmux_task_channel(c).is_null() && s["channel"] == tmux_task_channel(c))
-                || (c.resource_id.is_some() && s["resource_id"] == json!(c.resource_id)))
-            && (s["status"] == "abandoned" || s["status"] == "uncertain")
-        {
-            bail!("Unresolved run {}; inspect before reuse", s["id"]);
-        }
-    }
+    unresolved(c, id, &all()?)?;
     let cmds = runtime::commands(c, name)?;
     let r = runtime::runtime(c)?;
     let docker = matches!(&c.data.runtime, crate::config::RuntimeConfig::Docker { .. });
     let mut s = raw(id)?;
     s["status"] = json!("running");
+    s["queue"] = Value::Null;
+    s["waiting"] = json!(false);
     // Source state this run verifies; later edits make its result stale.
     s["source_fingerprint"] = json!(crate::evidence::fingerprint(c));
     s["pid"] = json!(std::process::id());
@@ -392,8 +510,14 @@ fn cli_code(s: &Value) -> i32 {
 }
 // Persist failure while the worker is still alive. A recorded child means
 // termination is not proven, so retain a blocking uncertain state.
-fn execute(c: &Project, name: &str, id: &str, expected: &str) -> Result<i32> {
-    let result = install_signals().and_then(|_| execute_inner(c, name, id, expected));
+fn execute(
+    c: &Project,
+    name: &str,
+    id: &str,
+    expected: &str,
+    queue: Option<Duration>,
+) -> Result<i32> {
+    let result = install_signals().and_then(|_| execute_inner(c, name, id, expected, queue));
     if let Err(ref error) = result {
         record_failure(id, error);
     }
@@ -408,6 +532,8 @@ fn record_failure(id: &str, error: &anyhow::Error) {
                 "uncertain"
             });
             s["exit_code"] = json!(2);
+            s["queue"] = Value::Null;
+            s["waiting"] = json!(false);
             s["error"] = json!(error.to_string());
             if let Err(e) = save(&p, &s) {
                 eprintln!("Unable to persist failure: {e:#}");
@@ -428,7 +554,8 @@ fn recover(id: &str) -> Result<Value> {
         bail!("Recovery busy");
     }
     let mut s = state(id)?;
-    if raw(id)?["status"] == "queued" {
+    let stored = raw(id)?;
+    if stored["status"] == "queued" && stored["waiting"] != json!(true) {
         bail!("Queued handshake requires manual investigation");
     }
     if s["status"] != "abandoned" && s["status"] != "uncertain" {
@@ -482,7 +609,17 @@ fn verdict(s: &Value) -> String {
         "passed" => "PASSED".into(),
         "failed" => format!("FAILED (exit {})", code.unwrap_or(1)),
         "running" => "RUNNING".into(),
-        "queued" => "QUEUED".into(),
+        "queued" => match s["queue"]["position"].as_u64() {
+            Some(n) => {
+                let blocker = s["queue"]["ahead"][0]
+                    .as_str()
+                    .or(s["queue"]["blocked_by"][0].as_str())
+                    .map(|i| format!(", waiting for run {}", &i[..i.len().min(8)]))
+                    .unwrap_or_default();
+                format!("QUEUED (position {n}{blocker})")
+            }
+            None => "QUEUED".into(),
+        },
         "cancelling" => "CANCELLING".into(),
         "timeout" => "TIMED OUT".into(),
         "cancelled" => "CANCELLED".into(),
@@ -639,6 +776,20 @@ fn follow(id: &str, tail: usize) -> Result<i32> {
         thread::sleep(Duration::from_millis(250));
     }
 }
+/// How long a run may wait in the queue. `start` queues by default (the caller already
+/// returned); `run` fails at once when busy unless `--queue` or `--queue-timeout N` is given.
+fn queue_wait(action: &str, args: &[String]) -> Result<Option<Duration>> {
+    if args.iter().any(|a| a == "--no-queue") {
+        return Ok(None);
+    }
+    let explicit = opt(args, "--queue-timeout")
+        .map(str::parse::<u64>)
+        .transpose()?;
+    let on = explicit.is_some()
+        || args.iter().any(|a| a == "--queue")
+        || matches!(action, "start" | "worker");
+    Ok(on.then(|| Duration::from_secs(explicit.unwrap_or(QUEUE_DEFAULT_SECS))))
+}
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
 }
@@ -766,13 +917,13 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                 scope(project)
             };
             let wanted: Vec<&str> = [
-                ("--running", "running"),
-                ("--failed", "failed"),
-                ("--passed", "passed"),
+                ("--running", &["running", "queued", "cancelling"][..]),
+                ("--failed", &["failed"]),
+                ("--passed", &["passed"]),
             ]
             .iter()
             .filter(|(f, _)| args.iter().any(|a| a == f))
-            .map(|x| x.1)
+            .flat_map(|x| x.1.iter().copied())
             .collect();
             let rows: Vec<Value> = all()?
                 .into_iter()
@@ -865,6 +1016,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
             }
         }
         "run" | "start" | "worker" => {
+            let queue = queue_wait(action, args)?;
             let c = context::load(project)?;
             let expected = opt(args, "--expected-digest").unwrap_or(&c.digest);
             verify(&c, expected)?;
@@ -889,7 +1041,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                 {
                     bail!("worker registration mismatch");
                 }
-                return execute(&c, name, id, expected);
+                return execute(&c, name, id, expected, queue);
             }
             let id = uuid::Uuid::new_v4().simple().to_string();
             let p = dir(&id)?;
@@ -909,6 +1061,10 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                         "--expected-digest",
                         expected,
                     ])
+                    .args(match queue {
+                        Some(q) => vec!["--queue-timeout".to_owned(), q.as_secs().to_string()],
+                        None => vec!["--no-queue".to_owned()],
+                    })
                     .stdin(Stdio::null())
                     .stdout(log.try_clone()?)
                     .stderr(log)
@@ -932,7 +1088,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                 emit(&s, 0)?;
                 Ok(0)
             } else {
-                let result = execute(&c, name, &id, expected);
+                let result = execute(&c, name, &id, expected, queue);
                 emit(&state(&id)?, tail)?;
                 result
             }
