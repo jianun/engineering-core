@@ -249,16 +249,22 @@ fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i3
         .mode(0o600)
         .open(p.join("output.log"))?;
     if c.data.mailbox().is_some() {
+        // Preflight failures happen before dispatch: the run is failed, not uncertain.
+        let ready = crate::tmux_task::preflight(c)?;
         s["child"] = json!({"tmux_dispatch_intent":true});
         save(&p, &s)?;
-        let (status, code) = crate::tmux_task::execute(c, &cmds, id, &mut log, || cancelled(&p))?;
-        s["status"] = json!(status);
-        s["exit_code"] = json!(code);
-        if status != "uncertain" {
+        let o = crate::tmux_task::execute(c, ready, &cmds, id, &mut log, || cancelled(&p))?;
+        s["status"] = json!(o.status);
+        s["exit_code"] = json!(o.exit_code);
+        s["termination_reason"] = json!(o.reason);
+        if let Some(m) = o.message {
+            s["error"] = json!(m);
+        }
+        if o.status != "uncertain" {
             s["child"] = Value::Null;
         }
         save(&p, &s)?;
-        return Ok(code);
+        return Ok(cli_code(&s));
     }
     let start = Instant::now();
     let budget = Duration::from_secs(c.data.timeout_seconds);
@@ -349,12 +355,31 @@ fn execute_inner(c: &Project, name: &str, id: &str, expected: &str) -> Result<i3
         save(&p, &s)?;
     }
     s["status"] = json!(result.0);
-    s["exit_code"] = json!(result.1);
+    // Only a program's own exit status is recorded as exit_code; 124/130/2 here are
+    // controller outcomes and are carried by status + termination_reason instead.
+    s["exit_code"] = if matches!(result.0, "passed" | "failed") { json!(result.1) } else { Value::Null };
+    s["termination_reason"] = json!(match result.0 {
+        "passed" | "failed" => "exited",
+        "timeout" => "timeout",
+        "cancelled" => "cancelled",
+        _ => "unconfirmed",
+    });
     if result.0 != "uncertain" {
         s["child"] = Value::Null;
     }
     save(&p, &s)?;
-    Ok(result.1)
+    Ok(cli_code(&s))
+}
+/// CLI exit status for a terminal record (transport contract, unchanged since 1.3):
+/// passed 0, failed = program status, timeout 124, cancelled 130, otherwise 2.
+fn cli_code(s: &Value) -> i32 {
+    match s["status"].as_str() {
+        Some("passed") => 0,
+        Some("failed") => s["exit_code"].as_i64().map(|n| n.clamp(1, 255) as i32).unwrap_or(1),
+        Some("timeout") => 124,
+        Some("cancelled") => 130,
+        _ => 2,
+    }
 }
 // Persist failure while the worker is still alive. A recorded child means
 // termination is not proven, so retain a blocking uncertain state.
@@ -536,6 +561,45 @@ fn emit(s: &Value, tail: usize) -> Result<()> {
     }
     Ok(())
 }
+/// Stream a run's log from a byte offset until the run is terminal and the log is drained.
+/// Ctrl-C ends the viewer only; the run continues. Exit status follows `cli_code`.
+fn follow(id: &str, tail: usize) -> Result<i32> {
+    let path = dir(id)?.join("output.log");
+    let mut out = std::io::stdout().lock();
+    // Start with the last `tail` lines of what exists so far.
+    let mut offset = match fs::read(&path) {
+        Ok(b) => {
+            let text = String::from_utf8_lossy(&b);
+            let lines: Vec<&str> = text.lines().collect();
+            if tail > 0 {
+                for l in &lines[lines.len().saturating_sub(tail)..] {
+                    writeln!(out, "{l}")?;
+                }
+            }
+            b.len() as u64
+        }
+        Err(_) => 0,
+    };
+    loop {
+        // Read state before draining, so output written before termination is never lost.
+        let s = state(id)?;
+        if let Ok(mut f) = File::open(&path) {
+            f.seek(SeekFrom::Start(offset))?;
+            offset += std::io::copy(&mut f, &mut out)?;
+            out.flush()?;
+        }
+        if !active(&s) {
+            drop(out);
+            if human() {
+                eprintln!("--- {} {} ---", s["task"].as_str().unwrap_or("?"), verdict(&s));
+            } else {
+                println!("{}", serde_json::to_string(&s)?);
+            }
+            return Ok(cli_code(&s));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
 }
@@ -686,6 +750,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
+        "log" if args.iter().any(|a| a == "--follow" || a == "-f") => follow(name, opt(args, "--tail").map(str::parse::<usize>).transpose()?.unwrap_or(20)),
         "status" | "log" => {
             emit(&state(name)?, tail)?;
             Ok(0)
@@ -707,7 +772,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                 let s = state(name)?;
                 if !active(&s) {
                     emit(&s, tail)?;
-                    return Ok(s["exit_code"].as_i64().unwrap_or(1) as i32);
+                    return Ok(cli_code(&s));
                 }
                 if timeout.is_some_and(|t| start.elapsed().as_secs() >= t) {
                     emit(&s, tail)?;
@@ -777,6 +842,10 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                 s["identity"] = json!(identity(child.id()));
                 save(&p, &s)?;
                 File::create(p.join("ready"))?;
+                if args.iter().any(|a| a == "--follow" || a == "-f") {
+                    eprintln!("Started {name} as run {id}; following its log (Ctrl-C stops following, not the task).");
+                    return follow(&id, 0);
+                }
                 emit(&s, 0)?;
                 Ok(0)
             } else {

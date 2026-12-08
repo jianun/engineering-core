@@ -56,18 +56,72 @@ pub fn doctor(c: &Project) -> Result<()> {
     }
     Ok(())
 }
-pub fn execute(
-    c: &Project,
-    cmds: &[Vec<String>],
-    id: &str,
-    log: &mut impl Write,
-    cancelled: impl Fn() -> bool,
-) -> Result<(&'static str, i32)> {
-    doctor(c)?;
-    let (dir, _, workdir) = channel(c)?;
-    let run = dir.join(id);
-    fs::create_dir(&run)?;
-    let mut script = format!("#!/usr/bin/env bash\nset -e\ncd -- {}\n", quote(&workdir));
+/// Terminal outcome of a mailbox run. `exit_code` is the program's real status, or
+/// `None` when the runner (not the program) ended it.
+pub struct Outcome {
+    pub status: &'static str,
+    pub exit_code: Option<i32>,
+    pub reason: &'static str,
+    pub message: Option<String>,
+}
+impl Outcome {
+    fn new(status: &'static str, exit_code: Option<i32>, reason: &'static str, message: Option<String>) -> Self {
+        Self { status, exit_code, reason, message }
+    }
+}
+
+/// Protocol advertised by the runner: `protocol` file (v2+), absent for legacy v1 runners.
+fn protocol(dir: &std::path::Path) -> u32 {
+    fs::read_to_string(dir.join("protocol")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(1)
+}
+
+/// Runner generation, which must match the one verified by `eng env attach` (if recorded).
+fn generation(c: &Project, dir: &std::path::Path) -> Result<String> {
+    let g = fs::read_to_string(dir.join("generation")).unwrap_or_default().trim().to_owned();
+    if g.is_empty() || !g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        bail!("runner did not publish a valid generation; restart it (eng env attach)");
+    }
+    if let Some(name) = &c.environment {
+        let state = crate::util::state_dir()?.join("environments").join(format!("{name}.json"));
+        if let Ok(raw) = fs::read(&state) {
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            if let Some(expected) = v["generation"].as_str() {
+                if expected != g {
+                    bail!("runner for environment {name} was restarted outside `eng env attach` (generation changed); re-run `eng env attach {name}`");
+                }
+            }
+        }
+    }
+    Ok(g)
+}
+
+fn publish_v2(c: &Project, run: &std::path::Path, cmds: &[Vec<String>], id: &str, workdir: &str, generation: &str) -> Result<()> {
+    if workdir.contains(['\n', '\0']) {
+        bail!("runtime working directory contains a newline or NUL");
+    }
+    for (i, argv) in cmds.iter().enumerate() {
+        let mut bytes = Vec::new();
+        for a in argv {
+            if a.contains('\0') {
+                bail!("command argument contains NUL");
+            }
+            bytes.extend_from_slice(a.as_bytes());
+            bytes.push(0);
+        }
+        fs::write(run.join(format!("argv.{i}")), bytes)?;
+    }
+    // Audit copy of the full request; the runner reads only `request` and argv files.
+    let manifest = serde_json::json!({"protocol": 2, "run_id": id, "generation": generation, "digest": c.digest,
+        "cwd": workdir, "commands": cmds, "timeout_seconds": c.data.timeout_seconds, "resource_id": c.resource_id});
+    fs::write(run.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    let request = format!("protocol=2\ngeneration={generation}\ntimeout={}\ncwd={workdir}\ncommands={}\n", c.data.timeout_seconds, cmds.len());
+    fs::write(run.join("request.tmp"), request)?;
+    fs::rename(run.join("request.tmp"), run.join("request"))?;
+    Ok(())
+}
+
+fn publish_v1(c: &Project, run: &std::path::Path, cmds: &[Vec<String>], id: &str, workdir: &str) -> Result<()> {
+    let mut script = format!("#!/usr/bin/env bash\nset -e\ncd -- {}\n", quote(workdir));
     for argv in cmds {
         script.push_str(&argv.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "));
         script.push('\n');
@@ -76,11 +130,78 @@ pub fn execute(
     fs::write(run.join("timeout"), c.data.timeout_seconds.to_string())?;
     fs::write(run.join("request.tmp"), id)?;
     fs::rename(run.join("request.tmp"), run.join("request"))?;
+    Ok(())
+}
+
+fn parse_v2(raw: &str, id: &str, generation: &str, user_cancel: bool) -> Outcome {
+    let v: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return Outcome::new("uncertain", None, "unconfirmed", Some("unreadable runner result".into())),
+    };
+    if v["run_id"] != id || v["generation"] != generation {
+        return Outcome::new("uncertain", None, "unconfirmed", Some("runner result does not match this run".into()));
+    }
+    let code = v["exit_code"].as_i64().map(|n| n as i32);
+    let message = v["message"].as_str().filter(|m| !m.is_empty()).map(str::to_owned);
+    match (v["termination"].as_str(), code) {
+        (Some("exited"), Some(0)) => Outcome::new("passed", Some(0), "exited", None),
+        (Some("exited"), Some(n)) => Outcome::new("failed", Some(n), "exited", None),
+        (Some("timeout"), _) => Outcome::new("timeout", None, "timeout", None),
+        // The host also requests cancellation when its own deadline passes.
+        (Some("cancelled"), _) => if user_cancel { Outcome::new("cancelled", None, "cancelled", message) } else { Outcome::new("timeout", None, "timeout", message) },
+        (Some("rejected"), _) => Outcome::new("failed", None, "rejected", message),
+        (Some("orphaned"), _) => Outcome::new("uncertain", code, "orphaned", message),
+        _ => Outcome::new("uncertain", None, "unconfirmed", Some("unknown runner result".into())),
+    }
+}
+
+fn parse_v1(raw: &str, user_cancel: bool) -> Result<Outcome> {
+    // Legacy runners overload 124/125/130; a real program exit with those codes is ambiguous.
+    let code: i32 = raw.trim().parse()?;
+    Ok(match code {
+        0 => Outcome::new("passed", Some(0), "exited", None),
+        124 => Outcome::new("timeout", None, "timeout", None),
+        130 if user_cancel => Outcome::new("cancelled", None, "cancelled", None),
+        125 => Outcome::new("uncertain", None, "orphaned", None),
+        n if (1..=255).contains(&n) => Outcome::new("failed", Some(n), "exited", None),
+        _ => Outcome::new("uncertain", None, "unconfirmed", None),
+    })
+}
+
+/// Checks that must pass before anything is dispatched. Failing here means nothing ran.
+pub struct Ready {
+    dir: PathBuf,
+    workdir: String,
+    gen: Option<String>,
+}
+pub fn preflight(c: &Project) -> Result<Ready> {
+    doctor(c)?;
+    let (dir, _, workdir) = channel(c)?;
+    let gen = if protocol(&dir) >= 2 { Some(generation(c, &dir)?) } else { None };
+    Ok(Ready { dir, workdir, gen })
+}
+
+pub fn execute(
+    c: &Project,
+    ready: Ready,
+    cmds: &[Vec<String>],
+    id: &str,
+    log: &mut impl Write,
+    cancelled: impl Fn() -> bool,
+) -> Result<Outcome> {
+    let Ready { dir, workdir, gen } = ready;
+    let run = dir.join(id);
+    fs::create_dir(&run)?;
+    match &gen {
+        Some(g) => publish_v2(c, &run, cmds, id, &workdir, g)?,
+        None => publish_v1(c, &run, cmds, id, &workdir)?,
+    }
     let start = Instant::now();
     let budget = Duration::from_secs(c.data.timeout_seconds);
     let mut offset = 0;
     let mut stop_at = None;
     let mut user_cancel = false;
+    let result_file = run.join(if gen.is_some() { "result.json" } else { "result" });
     loop {
         if let Ok(mut f) = fs::File::open(run.join("build.log")) {
             use std::io::{Seek, SeekFrom};
@@ -89,22 +210,18 @@ pub fn execute(
             offset += n;
             log.flush()?;
         }
-        if let Ok(raw) = fs::read_to_string(run.join("result")) {
-            if fs::metadata(run.join("build.log"))
-                .map(|m| m.len() > offset)
-                .unwrap_or(false)
-            {
+        if let Ok(raw) = fs::read_to_string(&result_file) {
+            if fs::metadata(run.join("build.log")).map(|m| m.len() > offset).unwrap_or(false) {
                 continue;
             }
-            let code: i32 = raw.trim().parse()?;
-            return Ok(match code {
-                0 => ("passed", 0),
-                124 => ("timeout", 124),
-                130 if user_cancel => ("cancelled", 130),
-                125 => ("uncertain", 2),
-                n if (1..=255).contains(&n) => ("failed", n),
-                _ => ("uncertain", 2),
-            });
+            let outcome = match &gen {
+                Some(g) => parse_v2(&raw, id, g, user_cancel),
+                None => parse_v1(&raw, user_cancel)?,
+            };
+            if let Some(m) = &outcome.message {
+                writeln!(log, "[eng] runner: {} ({m})", outcome.reason)?;
+            }
+            return Ok(outcome);
         }
         if stop_at.is_none() && (cancelled() || start.elapsed() >= budget) {
             user_cancel = cancelled();
@@ -112,8 +229,41 @@ pub fn execute(
             stop_at = Some(Instant::now());
         }
         if stop_at.is_some_and(|t| t.elapsed() > Duration::from_secs(12)) {
-            return Ok(("uncertain", 2));
+            return Ok(Outcome::new("uncertain", None, "unconfirmed", Some("runner did not acknowledge cancellation".into())));
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    fn r(term: &str, code: &str) -> String {
+        format!(r#"{{"protocol":2,"run_id":"{ID}","generation":"g1","termination":"{term}","exit_code":{code},"message":""}}"#)
+    }
+    #[test]
+    fn real_exit_codes_are_not_controller_outcomes() {
+        for code in [124, 125, 130] {
+            let o = parse_v2(&r("exited", &code.to_string()), ID, "g1", false);
+            assert_eq!((o.status, o.exit_code, o.reason), ("failed", Some(code), "exited"));
+        }
+        let o = parse_v2(&r("exited", "0"), ID, "g1", false);
+        assert_eq!((o.status, o.exit_code), ("passed", Some(0)));
+    }
+    #[test]
+    fn controller_outcomes() {
+        assert_eq!(parse_v2(&r("timeout", "null"), ID, "g1", false).status, "timeout");
+        assert_eq!(parse_v2(&r("cancelled", "null"), ID, "g1", true).status, "cancelled");
+        assert_eq!(parse_v2(&r("cancelled", "null"), ID, "g1", false).status, "timeout");
+        let o = parse_v2(&r("rejected", "null"), ID, "g1", false);
+        assert_eq!((o.status, o.exit_code, o.reason), ("failed", None, "rejected"));
+        assert_eq!(parse_v2(&r("orphaned", "0"), ID, "g1", false).status, "uncertain");
+    }
+    #[test]
+    fn foreign_results_are_not_trusted() {
+        assert_eq!(parse_v2(&r("exited", "0"), ID, "other-generation", false).status, "uncertain");
+        assert_eq!(parse_v2(&r("exited", "0"), "ffffffffffffffffffffffffffffffff", "g1", false).status, "uncertain");
+        assert_eq!(parse_v2("garbage", ID, "g1", false).status, "uncertain");
     }
 }

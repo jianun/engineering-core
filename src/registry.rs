@@ -340,8 +340,11 @@ pub fn runner_state(shared: &Path) -> (&'static str, Value) {
         .ok()
         .and_then(|t| t.elapsed().ok());
     let busy = fs::read_dir(shared).ok().is_some_and(|rd| {
-        rd.flatten()
-            .any(|e| e.path().join("claimed").exists() && !e.path().join("result").exists())
+        rd.flatten().any(|e| {
+            e.path().join("claimed").exists()
+                && !e.path().join("result").exists()
+                && !e.path().join("result.json").exists()
+        })
     });
     let state = match (ready.trim().is_empty(), age) {
         (true, _) => "stopped",

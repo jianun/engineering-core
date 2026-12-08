@@ -238,6 +238,12 @@ fn shared_environment_serves_two_modules() {
     let cfg_a = ma.join(".pi/engineering.json");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_a).unwrap()).unwrap();
     cfg["tasks"]["slow"] = serde_json::json!([["sleep", "3"]]);
+    cfg["tasks"]["exit124"] = serde_json::json!([["bash", "-c", "echo partial; exit 124"]]);
+    cfg["tasks"]["stream"] = serde_json::json!([[
+        "bash",
+        "-c",
+        "for i in 1 2 3; do echo line$i; sleep 0.4; done"
+    ]]);
     fs::write(&cfg_a, serde_json::to_vec(&cfg).unwrap()).unwrap();
     assert!(
         !s.eng(&ma, &["run", "build"]).status.success(),
@@ -283,6 +289,71 @@ fn shared_environment_serves_two_modules() {
         "wait returned before the slow task finished"
     );
     assert!(waited.status.success());
+
+    // Protocol v2: a program that really exits 124 is a failure with exit code 124,
+    // not a "timeout" (the protocol-v1 ambiguity).
+    let o = s.eng(&ma, &["run", "exit124"]);
+    assert_eq!(o.status.code(), Some(124));
+    let r: Value =
+        serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (
+            r["status"].as_str(),
+            r["exit_code"].as_i64(),
+            r["termination_reason"].as_str()
+        ),
+        (Some("failed"), Some(124), Some("exited")),
+        "{r}"
+    );
+    let req = fs::read_to_string(
+        mailbox
+            .join(r["id"].as_str().unwrap())
+            .join("manifest.json"),
+    )
+    .unwrap();
+    assert!(req.contains("\"protocol\": 2"), "v2 negotiated: {req}");
+
+    // start --follow streams the log while the task runs, then reports the outcome.
+    let t0 = Instant::now();
+    let o = s.eng(&ma, &["start", "stream", "--follow"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(text.contains("line1\nline2\nline3\n"), "{text}");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(800),
+        "follow returned before the task ended"
+    );
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (last["task"].as_str(), last["status"].as_str()),
+        (Some("stream"), Some("passed"))
+    );
+    // log --follow on a finished run prints the tail and returns its exit status.
+    let o = s.eng(&ma, &["log", "latest", "--follow", "--tail", "2"]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("line2\nline3\n"));
+
+    // A runner restarted outside `eng env attach` (new generation) is refused.
+    let state = s
+        .root
+        .join(".local/state/engineering-core/environments/phx.json");
+    let saved = fs::read(&state).unwrap();
+    let mut st: Value = serde_json::from_slice(&saved).unwrap();
+    st["generation"] = serde_json::json!("1-1");
+    fs::write(&state, serde_json::to_vec(&st).unwrap()).unwrap();
+    let o = s.eng(&ma, &["run", "build"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("restarted outside"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    fs::write(&state, saved).unwrap();
+    s.ok(&ma, &["run", "build"]);
 
     // Changing the shared profile invalidates every module's approval.
     let prof = s
