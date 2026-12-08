@@ -53,6 +53,8 @@ fn build() -> String {
 #[derive(Debug, Deserialize, Default)]
 pub struct Execution {
     pub mode: Option<String>,
+    /// Descriptive label from v1.3.7 configurations; accepted but not used.
+    #[allow(dead_code)]
     pub profile: Option<String>,
     pub setup: Option<String>,
     pub shared_dir: Option<String>,
@@ -205,7 +207,11 @@ impl Config {
         names
     }
     pub fn all_commands(&self) -> Vec<Vec<String>> {
-        self.task_names().iter().filter_map(|n| self.commands(n).ok()).flatten().collect()
+        self.task_names()
+            .iter()
+            .filter_map(|n| self.commands(n).ok())
+            .flatten()
+            .collect()
     }
     pub fn commands(&self, name: &str) -> Result<Vec<Vec<String>>> {
         let a = if let Some(items) = self.tasks.get(name) {

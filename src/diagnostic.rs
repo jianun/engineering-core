@@ -317,6 +317,23 @@ pub fn validate(raw: &[u8]) -> Vec<Diagnostic> {
     }
     out
 }
+/// Line of each JSON pointer in a valid document (for `eng config explain`).
+pub fn field_lines(raw: &[u8]) -> BTreeMap<String, usize> {
+    if serde_json::from_slice::<Value>(raw).is_err() {
+        return BTreeMap::new();
+    }
+    let mut scan = Scan {
+        s: raw,
+        i: 0,
+        spans: BTreeMap::new(),
+        duplicates: vec![],
+    };
+    scan.value(String::new());
+    scan.spans
+        .into_iter()
+        .map(|(k, at)| (k, raw[..at].iter().filter(|&&b| b == b'\n').count() + 1))
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,21 +358,4 @@ mod tests {
             "E_JSON_002"
         );
     }
-}
-/// Line of each JSON pointer in a valid document (for `eng config explain`).
-pub fn field_lines(raw: &[u8]) -> BTreeMap<String, usize> {
-    if serde_json::from_slice::<Value>(raw).is_err() {
-        return BTreeMap::new();
-    }
-    let mut scan = Scan {
-        s: raw,
-        i: 0,
-        spans: BTreeMap::new(),
-        duplicates: vec![],
-    };
-    scan.value(String::new());
-    scan.spans
-        .into_iter()
-        .map(|(k, at)| (k, raw[..at].iter().filter(|&&b| b == b'\n').count() + 1))
-        .collect()
 }

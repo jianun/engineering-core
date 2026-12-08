@@ -21,7 +21,13 @@ fn eng(home: &Path, cwd: &Path, args: &[&str]) -> (bool, String) {
 fn evidence(home: &Path, m: &Path) -> Value {
     let (ok, out) = eng(home, m, &["evidence", "--format", "json"]);
     assert!(ok, "{out}");
-    serde_json::from_str(&out).unwrap()
+    // `--format json` returns the versioned envelope; the evidence is its data.
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (v["schema_version"].as_i64(), v["ok"].as_bool()),
+        (Some(1), Some(true))
+    );
+    v["data"].clone()
 }
 fn git(m: &Path, args: &[&str]) {
     let ok = Command::new("git")

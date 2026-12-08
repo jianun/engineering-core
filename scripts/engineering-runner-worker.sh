@@ -17,6 +17,7 @@ exec 9>runner.lock
 flock -n 9 || { echo 'Runner already active' >&2; exit 1; }
 rm -f -- stop-request
 setup=${2:-}
+# shellcheck source=/dev/null # user-supplied setup script
 if [[ -n "$setup" ]]; then source "$setup" || exit 1; fi
 cd -- "$channel" || exit 1
 set -u
@@ -34,6 +35,7 @@ trap 'cleanup; exit 1' INT TERM HUP
 trap cleanup EXIT
 
 # Child: run each argv file in order from cwd; stop at the first failure with its status.
+# shellcheck disable=SC2016 # expanded later by the child bash, not here
 EXEC='d=$1; cd -- "$2" || exit 1; n=$3
 for ((i = 0; i < n; i++)); do
   mapfile -d "" -t a <"$d/argv.$i" || exit 1
@@ -55,7 +57,8 @@ while :; do
     [[ $d =~ /([0-9a-f]{32})$ ]] || continue
     id=${BASH_REMATCH[1]}
     [[ -f "$d/request" && ! -e "$d/claimed" ]] || continue
-    mv -- "$d/request" "$d/claimed" || exit 1
+    # The host may withdraw an unclaimed request by the same rename; then skip it.
+    mv -- "$d/request" "$d/claimed" 2>/dev/null || continue
     : >"$d/build.log"
     req_protocol='' req_generation='' req_timeout='' req_cwd='' req_commands=''
     while IFS='=' read -r k v; do
@@ -79,7 +82,7 @@ while :; do
     while kill -0 "$pid" 2>/dev/null; do
       touch heartbeat
       if [[ -f "$d/cancel" ]] || (( SECONDS - start >= req_timeout )); then
-        reason=timeout; [[ -f "$d/cancel" ]] && reason=cancelled
+        reason='timeout'; [[ -f "$d/cancel" ]] && reason='cancelled'
         kill -TERM -- "-$pid" 2>/dev/null || true
         for _ in {1..20}; do kill -0 -- "-$pid" 2>/dev/null || break; sleep .1; done
         kill -KILL -- "-$pid" 2>/dev/null || true

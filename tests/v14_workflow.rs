@@ -186,7 +186,11 @@ fn shared_environment_serves_two_modules() {
     s.ok(&ws, &["env", "attach", "phx", "--verify"]);
     let st: Value =
         serde_json::from_str(&s.ok(&ws, &["env", "status", "phx", "--format", "json"])).unwrap();
-    assert_eq!(st["state"], "ready");
+    assert_eq!(
+        (st["schema_version"].as_i64(), st["data"]["state"].as_str()),
+        (Some(1), Some("ready")),
+        "{st}"
+    );
 
     // Both modules discover the single registered environment automatically.
     for m in [&ma, &mb] {

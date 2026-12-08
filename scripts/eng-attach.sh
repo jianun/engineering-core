@@ -10,6 +10,7 @@ mailbox=${1:?Usage: bash eng-attach.sh MAILBOX}
 cd -- "$mailbox"
 mailbox=$(pwd -P)
 base=$(cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck disable=SC2016 # literal command name in the message
 [[ -s challenge ]] || { echo 'No pending attach challenge; run `eng env attach NAME` on the host first.' >&2; exit 1; }
 rm -f -- attach-response attach-response.tmp
 # Attaching binds the runner to THIS shell: replace any runner that is already running.

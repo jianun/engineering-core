@@ -733,10 +733,7 @@ fn print_list(args: &[String]) -> Result<i32> {
         })
         .collect();
     if json_format(args) {
-        println!(
-            "{}",
-            serde_json::to_string(&json!({"schema_version": 1, "ok": true, "data": rows}))?
-        );
+        util::print_json(&json!(rows))?;
         return Ok(0);
     }
     if rows.is_empty() {
@@ -766,7 +763,7 @@ fn profile_action(p: &Profile, action: &str, args: &[String]) -> Result<i32> {
             let s = status(p);
             let ok = matches!(s["state"].as_str(), Some("ready" | "busy" | "direct"));
             if json_format(args) {
-                println!("{}", serde_json::to_string(&s)?);
+                util::print_json(&s)?;
             } else {
                 println!("{}: {}", p.id, s["state"].as_str().unwrap_or("?"));
                 if s["state"] == "stopped" || s["state"] == "stale" {

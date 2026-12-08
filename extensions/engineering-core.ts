@@ -12,6 +12,18 @@ const TASK = '^[a-z][a-z0-9_-]{0,31}$';
 const RUN = '^([0-9a-f]{8,32}|latest)$';
 const LIMIT = 20000;
 const out = (r: { stdout: string; stderr: string }) => (r.stdout + (r.stderr ? '\n' + r.stderr : '')).trim().slice(-LIMIT);
+// `--format json` output: the versioned envelope {schema_version, ok, data, diagnostics}
+// (eng >= 1.4.0 final), or the bare value from earlier builds. Returns the payload.
+function engJson<T>(stdout: string): T | undefined {
+  const line = stdout.trim().split('\n')[0];
+  let v: unknown;
+  try { v = JSON.parse(line); } catch { return undefined; }
+  if (v && typeof v === 'object' && 'schema_version' in v && 'data' in v) {
+    const env = v as { ok?: boolean; data: T };
+    return env.ok === false ? undefined : env.data;
+  }
+  return v as T;
+}
 const text = (t: string, details: Record<string, unknown> = {}) => ({ content: [{ type: 'text' as const, text: t }], details });
 type Ctx = { cwd: string; hasUI: boolean; ui: { confirm(title: string, message: string): Promise<boolean> } };
 type EngContext = {
@@ -60,9 +72,10 @@ export default function (pi: ExtensionAPI) {
       for (const w of [...watched.values()]) {
         const r = await pi.exec(cli, ['--project', w.cwd, 'status', w.id, '--tail', '40', '--format', 'json']).catch(() => undefined);
         if (!r || r.code !== 0) continue;
-        const [first, ...log] = r.stdout.split('\n');
-        let s: { status?: string; exit_code?: number; created?: number };
-        try { s = JSON.parse(first); } catch { continue; }
+        const s = engJson<{ status?: string; exit_code?: number; created?: number; log_tail?: string[] }>(r.stdout);
+        if (!s) continue;
+        // Enveloped output carries the log tail as data; older output prints it after the JSON line.
+        const log = s.log_tail ?? r.stdout.split('\n').slice(1);
         if (ACTIVE.includes(s.status ?? '')) continue;
         watched.delete(w.id);
         const ok = s.status === 'passed';
@@ -96,7 +109,7 @@ export default function (pi: ExtensionAPI) {
     const r = await pi.exec(cli, ['--project', ctx.cwd, 'list', '--running', '--format', 'json']).catch(() => undefined);
     if (!r || r.code !== 0) return;
     try {
-      for (const s of JSON.parse(r.stdout) as Array<{ id: string; task: string; created?: number }>) watch(s.id, s.task, ctx.cwd, ctx, (s.created ?? Date.now() / 1000) * 1000);
+      for (const s of engJson<Array<{ id: string; task: string; created?: number }>>(r.stdout) ?? []) watch(s.id, s.task, ctx.cwd, ctx, (s.created ?? Date.now() / 1000) * 1000);
     } catch { /* not a configured project: nothing to watch */ }
   });
   pi.on('session_shutdown', async () => {
@@ -132,7 +145,7 @@ export default function (pi: ExtensionAPI) {
   async function evidence(cwd: string, signal?: AbortSignal): Promise<Evidence | undefined> {
     const r = await pi.exec(cli, ['--project', cwd, 'evidence', '--format', 'json'], { signal }).catch(() => undefined);
     if (!r || r.code !== 0) return undefined;
-    try { return JSON.parse(r.stdout) as Evidence; } catch { return undefined; }
+    return engJson<Evidence>(r.stdout);
   }
   const describe = (e: Evidence) => Object.entries(e.tasks)
     .map(([t, v]) => `${t}: ${v.state.replace('_', ' ')}${v.run_id ? ` (run ${v.run_id.slice(0, 8)})` : ''}`).join('; ');

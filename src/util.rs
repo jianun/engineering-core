@@ -161,6 +161,74 @@ pub fn tilde(p: &Path) -> String {
     }
 }
 
+// ---------------------------------------------------------------- versioned JSON output
+// `--format json` selects the versioned envelope for every command:
+//   {"schema_version":1,"ok":bool,"data":...,"diagnostics":[{"code","message"}]}
+// Without it, existing output is unchanged (plain JSON when piped, text on a terminal).
+static ENVELOPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_envelope(on: bool) {
+    ENVELOPE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn envelope() -> bool {
+    ENVELOPE.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn wrap(data: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"schema_version": 1, "ok": true, "data": data, "diagnostics": []})
+}
+/// Print a JSON value: enveloped under `--format json`, otherwise compact as before.
+pub fn print_json(v: &serde_json::Value) -> Result<()> {
+    if envelope() {
+        println!("{}", serde_json::to_string(&wrap(v.clone()))?);
+    } else {
+        println!("{}", serde_json::to_string(v)?);
+    }
+    Ok(())
+}
+/// Like `print_json`, but pretty-printed when not enveloped (human-facing commands).
+pub fn print_json_pretty(v: &serde_json::Value) -> Result<()> {
+    if envelope() {
+        return print_json(v);
+    }
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+/// Stable error code for an error message. Error texts stay human-readable; machine
+/// clients branch on the code.
+pub fn error_code(message: &str) -> &'static str {
+    const CODES: &[(&str, &str)] = &[
+        ("not trusted", "E_UNTRUSTED"),
+        ("Approved digest changed", "E_UNTRUSTED"),
+        ("busy", "E_BUSY"),
+        ("Ambiguous run", "E_AMBIGUOUS_ID"),
+        ("No run matches", "E_UNKNOWN_ID"),
+        ("Invalid run", "E_UNKNOWN_ID"),
+        ("No runs for this project", "E_UNKNOWN_ID"),
+        ("Unresolved run", "E_UNRESOLVED_RUN"),
+        ("Manual recovery required", "E_UNRESOLVED_RUN"),
+        ("Unconfirmed process", "E_UNRESOLVED_RUN"),
+        ("is not registered", "E_ENV_UNAVAILABLE"),
+        ("not running", "E_ENV_UNAVAILABLE"),
+        ("heartbeat stale", "E_ENV_UNAVAILABLE"),
+        ("generation", "E_ENV_UNAVAILABLE"),
+        ("container", "E_ENV_UNAVAILABLE"),
+        ("No project configuration", "E_NO_CONFIG"),
+        ("Task not configured", "E_NO_TASK"),
+        ("Configuration", "E_CONFIG"),
+        ("E_CFG", "E_CONFIG"),
+        ("E_JSON", "E_CONFIG"),
+    ];
+    CODES
+        .iter()
+        .find(|(needle, _)| message.contains(needle))
+        .map(|x| x.1)
+        .unwrap_or("E_FAILED")
+}
+pub fn error_envelope(e: &anyhow::Error) -> serde_json::Value {
+    let message = format!("{e:#}");
+    serde_json::json!({"schema_version": 1, "ok": false, "data": null,
+        "diagnostics": [{"code": error_code(&message), "message": message}]})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,14 @@
+{
+  "name": "engineering-core-pi-extension",
+  "private": true,
+  "description": "Type-check the Engineering Core Pi extension against the pinned, supported Pi SDK.",
+  "scripts": {
+    "check": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@types/node": "22.19.19",
+    "typebox": "1.3.27",
+    "typescript": "5.9.3"
+  }
+}

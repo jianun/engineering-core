@@ -544,7 +544,33 @@ fn id_dir_mtime(id: &str) -> Option<u64> {
         .ok()
         .map(|d| d.as_secs())
 }
+fn tail_lines(s: &Value, tail: usize) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if tail == 0 {
+        return Ok(out);
+    }
+    if let Some(p) = s["log"].as_str() {
+        if let Ok(mut f) = File::open(p) {
+            let n = f.metadata()?.len();
+            f.seek(SeekFrom::Start(n.saturating_sub(65536)))?;
+            let mut b = Vec::new();
+            f.take(65536).read_to_end(&mut b)?;
+            let text = String::from_utf8_lossy(&b);
+            let lines: Vec<_> = text.lines().collect();
+            out = lines[lines.len().saturating_sub(tail.min(500))..]
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+        }
+    }
+    Ok(out)
+}
 fn emit(s: &Value, tail: usize) -> Result<()> {
+    if crate::util::envelope() {
+        let mut data = s.clone();
+        data["log_tail"] = json!(tail_lines(s, tail)?);
+        return crate::util::print_json(&data);
+    }
     if human() {
         println!("{}", summary(s));
         if tail > 0 {
@@ -606,7 +632,7 @@ fn follow(id: &str, tail: usize) -> Result<i32> {
                     verdict(&s)
                 );
             } else {
-                println!("{}", serde_json::to_string(&s)?);
+                crate::util::print_json(&s)?;
             }
             return Ok(cli_code(&s));
         }
@@ -619,16 +645,32 @@ fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
 /// `eng evidence [--format json]`: which configured task results cover the current code.
 pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
     let c = context::load(project)?;
-    let runs: Vec<Value> = all()?.into_iter().filter(|s| s["project"] == json!(c.module)).collect();
+    let runs: Vec<Value> = all()?
+        .into_iter()
+        .filter(|s| s["project"] == json!(c.module))
+        .collect();
     let e = crate::evidence::evaluate(&c, &runs);
     if crate::util::json_format(args) || unsafe { libc::isatty(1) } != 1 {
-        println!("{}", serde_json::to_string(&e)?);
+        crate::util::print_json(&e)?;
     } else {
-        println!("Verification of the current code: {}", e["verdict"].as_str().unwrap_or("?").to_uppercase().replace('_', " "));
+        println!(
+            "Verification of the current code: {}",
+            e["verdict"]
+                .as_str()
+                .unwrap_or("?")
+                .to_uppercase()
+                .replace('_', " ")
+        );
         if let Some(t) = e["tasks"].as_object() {
             for (name, r) in t {
-                let run = r["run_id"].as_str().map(|i| format!("  run {}", &i[..i.len().min(8)])).unwrap_or_default();
-                println!("  {name:<10} {:<14}{run}", r["state"].as_str().unwrap_or("?"));
+                let run = r["run_id"]
+                    .as_str()
+                    .map(|i| format!("  run {}", &i[..i.len().min(8)]))
+                    .unwrap_or_default();
+                println!(
+                    "  {name:<10} {:<14}{run}",
+                    r["state"].as_str().unwrap_or("?")
+                );
             }
         }
         println!("  ({})", e["note"].as_str().unwrap_or(""));
@@ -778,7 +820,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                     );
                 }
             } else {
-                println!("{}", serde_json::to_string(&rows)?);
+                crate::util::print_json(&json!(rows))?;
             }
             Ok(0)
         }
@@ -813,6 +855,9 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                     return Ok(cli_code(&s));
                 }
                 if timeout.is_some_and(|t| start.elapsed().as_secs() >= t) {
+                    // A client deadline is not a task outcome: report pending (exit 3).
+                    let mut s = s;
+                    s["pending"] = json!(true);
                     emit(&s, tail)?;
                     return Ok(3);
                 }

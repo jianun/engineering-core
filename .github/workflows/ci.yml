@@ -1,13 +1,44 @@
-name: Rust validation
+name: Engineering Core CI
 on: [push, pull_request, workflow_dispatch]
+
 jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Linux (release gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup update stable && rustup component add rustfmt clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Tests (unit, CLI, end-to-end, failure injection)
+        run: cargo test --locked --all-targets
+      - name: Runner protocol smoke test
+        run: bash tests/runner-smoke.sh
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq shellcheck
+          shellcheck --version
+          shellcheck scripts/*.sh tests/runner-smoke.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pi extension type-check (pinned Pi SDK)
+        working-directory: extensions
+        run: npm ci --no-audit --no-fund && npm run check
+      - name: Release build
+        run: cargo build --locked --release
+
+  macos:
+    # The host CLI is expected to build on macOS; the runner and the end-to-end
+    # suites rely on Linux tools (setsid, flock), so only unit tests run here.
+    name: macOS (build + unit tests, informational)
+    runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable
-      - run: cargo test --all-targets
-      - run: cargo build --release
+      - run: cargo build --locked
+      - run: cargo test --locked --bins

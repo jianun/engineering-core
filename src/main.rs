@@ -4,11 +4,11 @@ mod config;
 mod context;
 mod diagnostic;
 mod discovery;
-mod inputs;
-mod migrate;
-mod evidence;
 mod docker_task;
 mod environment;
+mod evidence;
+mod inputs;
+mod migrate;
 mod model;
 mod registry;
 mod runtime;
@@ -180,6 +180,10 @@ fn config_cmd(project: &std::path::Path, args: &[String]) -> Result<i32> {
 
 fn run() -> Result<i32> {
     let args: Vec<String> = env::args().skip(1).collect();
+    util::set_envelope(
+        args.windows(2)
+            .any(|w| w[0] == "--format" && w[1] == "json"),
+    );
     let mut project = env::current_dir()?;
     let mut i = 0;
     if args.first().map(String::as_str) == Some("--project") {
@@ -223,7 +227,11 @@ fn run() -> Result<i32> {
             let ds = diagnostic::validate(&raw);
             if !ds.is_empty() {
                 if util::json_format(rest) {
-                    println!("{}", json!({"valid":false,"file":file,"diagnostics":ds}));
+                    println!(
+                        "{}",
+                        // Envelope plus the 1.3 top-level keys (valid, file), which scripts already use.
+                        json!({"schema_version":1,"ok":false,"valid":false,"file":file,"data":{"valid":false,"file":file},"diagnostics":ds})
+                    );
                 } else {
                     for d in ds {
                         eprintln!(
@@ -244,7 +252,10 @@ fn run() -> Result<i32> {
                 tmux_task::doctor(&c)?;
             }
             if util::json_format(rest) {
-                println!("{}", json!({"valid":true,"file":c.config,"diagnostics":[]}));
+                println!(
+                    "{}",
+                    json!({"schema_version":1,"ok":true,"valid":true,"file":c.config,"data":{"valid":true,"file":c.config},"diagnostics":[]})
+                );
             } else {
                 println!("Configuration valid: {}", c.config.display());
             }
@@ -252,16 +263,19 @@ fn run() -> Result<i32> {
         }
         "env" => registry::dispatch(&project, rest),
         "context" => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&context_json(&project)?)?
-            );
+            util::print_json_pretty(&context_json(&project)?)?;
             Ok(0)
         }
         "trust" => {
             let c = context::load(&project)?;
             trust::grant(&c)?;
-            println!("Trusted configuration digest {}", c.digest);
+            if util::envelope() {
+                util::print_json(
+                    &json!({"trusted": true, "digest": c.digest, "trust_inputs": c.trust_inputs}),
+                )?;
+            } else {
+                println!("Trusted configuration digest {}", c.digest);
+            }
             Ok(0)
         }
         "preview" | "plan" => {
@@ -280,12 +294,9 @@ fn run() -> Result<i32> {
                     .map(|a| r.wrap(a, t))
                     .collect::<Result<Vec<_>>>()?
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &json!({"digest":c.digest,"argv":commands,"runtime":format!("{:?}",c.data.runtime),"environment":c.environment,"resource_id":c.resource_id,"cwd":c.module,"trust_inputs":c.trust_inputs,"trust_note":"Approval covers this configuration, the environment profile and the files listed in trust_inputs; files those scripts call are not covered.","timeout_seconds":t,"task":name,"trusted":action=="plan","executable":false})
-                )?
-            );
+            util::print_json_pretty(
+                &json!({"digest":c.digest,"argv":commands,"runtime":format!("{:?}",c.data.runtime),"environment":c.environment,"resource_id":c.resource_id,"cwd":c.module,"trust_inputs":c.trust_inputs,"trust_note":"Approval covers this configuration, the environment profile and the files listed in trust_inputs; files those scripts call are not covered.","timeout_seconds":t,"task":name,"trusted":action=="plan","executable":false}),
+            )?;
             Ok(0)
         }
         "run" | "start" | "status" | "log" | "cancel" | "list" | "wait" | "recover" | "worker" => {
@@ -303,6 +314,9 @@ fn main() -> ExitCode {
         Ok(n) => ExitCode::from(n as u8),
         Err(e) => {
             eprintln!("{e:#}");
+            if util::envelope() {
+                println!("{}", util::error_envelope(&e));
+            }
             ExitCode::from(2)
         }
     }

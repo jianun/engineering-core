@@ -1,25 +1,138 @@
-# Engineering Core 1.4.0 — development candidate
+# Engineering Core 1.4.0
 
-**Quick start (1.4):** `eng setup` → `eng env attach NAME` (once per SDK environment) → `eng init` (once per module) → `eng trust` → `pi`. See [1.4.0 getting started](docs/V1.4.0.md) and the [design specification](docs/Engineering-Core-v1.4-Design.md).
-Native Rust migration preview. Unix only. Python is not invoked by the CLI or Pi adapter. Legacy sources are reference only.
+Engineering Core is a local control plane for AI-assisted development with [Pi](https://github.com/earendil-works). Pi reads requirements and edits code. Engineering Core (`eng`) resolves the project, runs the configured builds and tests in the right environment, records evidence, and enforces approval. The main use case is an AOSP C++ module built in an existing Docker container whose build environment was set up interactively (`source build/envsetup.sh && lunch …`). Plain host projects (Cargo, CMake, Gradle, Maven) work too.
 
-Build: `cargo test && cargo build --release`. Put target/release on PATH, or set ENG_BIN to the absolute binary path for Pi. Use `eng context`, `eng preview build`, inspect configuration and scripts, `eng trust`, `eng plan build`, `eng start build`, `eng status ID`, `eng wait ID`, `eng cancel ID`, `eng log ID`.
+Linux is the supported platform. The CLI builds on macOS, but the runner is Linux-only.
 
-Native state is stored in ~/.local/state/engineering-core/native-runs, separate from legacy history. Stop all legacy workers before switching. Resource locks share the legacy lock directory. Do not mix versions. No automatic history pruning. An uncertain or abandoned run blocks reuse of the matching module/build root; manual investigation is required. Do not remove state until all associated work is independently confirmed stopped. Docker cancellation is deliberately fail-closed: killing the client is not proof of remote termination. No remote recovery, daemon, SQLite, or automatic orphan cleanup in this preview. SIGINT, SIGTERM and SIGHUP request cooperative cancellation during execution. Early worker handshake or configuration failures may still be classified abandoned. Normal leader exit with surviving group members is marked uncertain; no signal is sent to a potentially reused group ID. Process group checks cannot detect descendants that escape the group. Configuration approval binds configuration bytes only, not scripts. Not a sandbox.
+## Install
 
-Rust compilation and Pi/Docker integration have not been verified in the authoring environment. Do not use for production until tested.
+```bash
+cargo install --locked --path . --force     # puts `eng` in ~/.cargo/bin
+eng setup                                   # --dry-run to preview, --upgrade after updating eng
+```
 
-See [Beta.2 Docker cancellation](docs/BETA2.md) for requirements and limitations.
+`eng setup` installs these into `~/.config/engineering-core/`:
 
-See [1.3.5 routing and recovery](docs/V1.3.5.md). Legacy Python sources are no longer distributed; retain the prior archive separately. Recovery is limited to records without recorded spawn intent. The model router is advisory only.
+- the runner scripts
+- the Pi extension (`~/.pi/agent/extensions/engineering-core.ts`)
+- model-routing policies
+- a managed block in `~/.pi/agent/AGENTS.md`
 
-Advanced routing: see [V1.3.5.1 guide](docs/V1.3.5.1.md).
+It never overwrites files you changed. User-modified files and symlinks are preserved, and `--upgrade` writes `*.eng-new` proposals for them and backs up whatever it replaces.
 
-## v1.3.6 candidate
+## Set up a project
 
-See [installation and Tmux guide](docs/V1.3.6.md). Both AGENTS.md templates are in templates/agents/.
+**Building inside a Docker container (e.g. AOSP).** Do this once per container setup:
 
-See [v1.3.6.1 upgrade guide](docs/V1.3.6.1.md) for background runner and diagnostics.
+```bash
+# Host terminal, inside the source checkout that is mounted into the container:
+cd ~/workspace/aosp
+eng env attach phoenix          # "phoenix" is any name; prints one command and waits
+# Container terminal where envsetup/lunch is done: run the printed command, e.g.
+bash ~/workspace/aosp/.eng-mailbox/phoenix/bin/eng-attach.sh ~/workspace/aosp/.eng-mailbox/phoenix
+```
 
-## 1.3.7 persistent environments
-See docs/V1.3.7.md. Prefer direct Docker for cheap setup; use persistent Docker for expensive setup. Tmux is optional. Check readiness before tasks, restart after setup changes, and avoid overlapping manual builds. Never trust or start an environment without user approval.
+Then, once per module:
+
+```bash
+cd ~/workspace/aosp/vendor/acme/my-module
+eng init --build-script my_module_unit_test.sh   # finds scripts in the module or at the AOSP root
+eng preview build                                # exact commands, environment, covered files
+eng trust
+```
+
+**Building on the host.** Run `cd <project>; eng init; eng preview build; eng trust`. Build commands for Cargo, CMake, Gradle and Maven are inferred.
+
+Every module under the checkout shares the attached environment:
+
+- The SDK is initialized once, in your own terminal; eng never runs `lunch` and never starts, stops or restarts containers.
+- Modules in one environment build one at a time. A second build fails with "busy" instead of running in parallel.
+- When the container restarts or you redo envsetup/lunch, run `eng env attach NAME` again.
+
+A module's configuration (`.pi/engineering.json`) is typically two lines:
+
+```json
+{ "environment": "phoenix", "timeout_seconds": 3600,
+  "tasks": { "build": [["bash", "-c", "cd -- \"${ANDROID_BUILD_TOP:?...}\" && exec ./my_module_unit_test.sh"]] } }
+```
+
+## Daily use
+
+**In Pi**, ask in plain language ("implement …", "start the build", "is this verified?"):
+
+- Pi starts builds in the background and stays usable. The footer shows progress, and the result is posted into the conversation.
+- Every final report states which configured tasks cover the current code.
+- If Pi changed code without a covering build, it is reminded once.
+
+**On the command line:**
+
+| Command | Purpose |
+|---|---|
+| `eng run build` / `eng start build [--follow]` | Foreground (blocks; Ctrl-C cancels) / background run |
+| `eng status latest`, `eng list [--all\|--running\|--failed\|--passed]` | State and history; selectors: full ID, 8+ char prefix, `latest` |
+| `eng log latest [--follow] [--tail N]`, `eng wait latest` | Logs (follow is live; Ctrl-C stops the viewer only) |
+| `eng cancel latest`, `eng recover ID` | Cancellation; conservative recovery of unresolved runs |
+| `eng evidence` | Whether build/test results cover the code as it is now |
+| `eng env list\|status\|logs\|stop [NAME]` | Environments and runner health |
+| `eng config show\|explain`, `eng validate`, `eng doctor` | Effective configuration with provenance; static and runtime checks |
+| `eng migrate`, `eng history clean`, `eng agents status\|diff\|upgrade` | Upgrade old configs, prune history, manage AGENTS blocks |
+
+Output depends on where it goes:
+
+- **Terminal:** commands print readable text.
+- **Pipe:** they print JSON, unchanged since 1.3.
+- **`--format json`:** a versioned envelope, `{"schema_version":1,"ok":…,"data":…,"diagnostics":[{"code":…,"message":…}]}`, with stable error codes (`E_UNTRUSTED`, `E_BUSY`, `E_UNKNOWN_ID`, `E_AMBIGUOUS_ID`, `E_UNRESOLVED_RUN`, `E_ENV_UNAVAILABLE`, `E_NO_CONFIG`, `E_NO_TASK`, `E_CONFIG`, `E_FAILED`).
+
+**Exit codes:**
+
+- `passed`: 0
+- `failed`: the program's own status
+- `timeout`: 124
+- `cancelled`: 130
+- uncertain, abandoned or an error: 2
+- `wait` deadline reached while the run is still active: 3 (`pending`)
+
+## Run states
+
+The **status** of a run is one of:
+
+- `passed`: the only success
+- `failed`, `timeout`, `cancelled`
+- `uncertain` or `abandoned`: termination could not be proven, for example because the runner or worker died. These **block** new runs in the same module or environment until a person investigates. `eng recover` resolves only runs where nothing was started.
+
+A separate **termination reason** says why the run ended:
+
+- `exited`: the program ended by itself
+- `timeout`, `cancelled`
+- `orphaned`: processes outlived the command
+- `rejected`: the runner refused the request
+- `runner_lost`: the runner's heartbeat stopped
+
+`exit_code` is only ever the program's own status.
+
+## Safety model
+
+- **Approval scope.** Approval (`eng trust`) binds the exact configuration, the environment profile, and the contents of every file a task runs directly (listed as `trust_inputs`). Changing any of them requires approval again. Files those scripts call are not covered.
+- **Pi needs your confirmation** for every build, cancellation, configuration write and model switch. It never runs `eng trust`, `eng env attach`, Docker lifecycle commands or SDK setup by itself.
+- **Fail-closed.**
+  - Missing acknowledgements, corrupt state or unconfirmed termination are never reported as success and are never retried automatically.
+  - Docker cancellation is not considered proven just because the client was killed.
+  - Processes that escape their process group cannot be detected.
+- **Not a sandbox.** Commands run with your privileges. The mailbox is private (0700) but offers no isolation from other processes running as your user.
+
+## Development
+
+```bash
+bash scripts/check.sh     # fmt, clippy -D warnings, all tests, runner smoke test, ShellCheck,
+                          # Pi extension type-check (pinned SDK, extensions/package.json), release build
+```
+
+CI (`.github/workflows/ci.yml`) runs the same gate on Linux, plus an informational macOS build and unit-test job.
+
+## Documentation
+
+- [Migration from 1.3.x](MIGRATION.md)
+- [1.4.0 user guide](docs/V1.4.0.md)
+- [Design specification](docs/Engineering-Core-v1.4-Design.md)
+- [Changelog](CHANGELOG.md)
+- Earlier release notes: `docs/V1.3.*.md`, `docs/BETA*.md`, `docs/BASELINE-UPGRADE.md`

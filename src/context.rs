@@ -128,7 +128,10 @@ pub fn load(start: &Path) -> Result<Context> {
     if let Some(r) = crate::discovery::aosp_root(&module) {
         bases.push(r);
     }
-    if let Some(h) = profile.as_ref().and_then(|p: &Profile| Path::new(&p.host_root).canonicalize().ok()) {
+    if let Some(h) = profile
+        .as_ref()
+        .and_then(|p: &Profile| Path::new(&p.host_root).canonicalize().ok())
+    {
         bases.push(h);
     }
     bases.dedup();

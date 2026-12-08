@@ -35,6 +35,7 @@ grep -q success "$d/$(id 1)/build.log"
 # Genuine 124/125/130 are program results, not controller outcomes (protocol v1 bug).
 for c in 124 125 130; do submit "$(id $((100+c)))" 10 "$gen" "$d" -- bash -c "exit $c"; expect "$(id $((100+c)))" exited "$c"; done
 # argv is passed literally: no eval, no expansion, quotes preserved.
+# shellcheck disable=SC2016 # literal $HOME must reach the command unexpanded
 submit "$(id 3)" 10 "$gen" "$d" -- printf '%s|' 'a b' '$HOME' "it's" '*'; expect "$(id 3)" exited 0
 [[ $(cat "$d/$(id 3)/build.log") == "a b|\$HOME|it's|*|" ]]
 # Several commands run in order from cwd and stop at the first failure.
