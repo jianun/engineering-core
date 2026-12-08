@@ -312,6 +312,64 @@ pub fn validate(raw: &[u8]) -> Vec<Diagnostic> {
                 err("/tasks", "Expected object");
             }
         }
+        if let Some(r) = o.get("requires") {
+            if let Some(r) = r.as_object() {
+                let mut names: std::collections::BTreeSet<String> = o
+                    .get("tasks")
+                    .and_then(Value::as_object)
+                    .map(|t| t.keys().cloned().collect())
+                    .unwrap_or_default();
+                for k in ["build", "test", "lint", "clean"] {
+                    if o.contains_key(k) {
+                        names.insert(k.into());
+                    }
+                }
+                let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                for (k, v) in r {
+                    let p = format!("/requires/{}", k.replace('~', "~0").replace('/', "~1"));
+                    if !names.contains(k) {
+                        err(&p, "Not a configured task");
+                    }
+                    let Some(list) = v.as_array().filter(|l| !l.is_empty()) else {
+                        err(&p, "Expected a nonempty array of task names");
+                        continue;
+                    };
+                    for (i, x) in list.iter().enumerate() {
+                        let q = format!("{p}/{i}");
+                        match x.as_str() {
+                            Some(n) if n == k => err(&q, "A task cannot require itself"),
+                            Some(n) if !names.contains(n) => err(&q, "Not a configured task"),
+                            Some(n) => graph.entry(k).or_default().push(n),
+                            None => err(&q, "Expected a task name"),
+                        }
+                    }
+                }
+                // A requirement cycle could never be satisfied.
+                for start in graph.keys() {
+                    let (mut stack, mut seen) = (vec![*start], std::collections::BTreeSet::new());
+                    while let Some(n) = stack.pop() {
+                        for next in graph.get(n).into_iter().flatten() {
+                            if next == start {
+                                err(
+                                    &format!(
+                                        "/requires/{}",
+                                        start.replace('~', "~0").replace('/', "~1")
+                                    ),
+                                    "Requirement cycle",
+                                );
+                                stack.clear();
+                                break;
+                            }
+                            if seen.insert(*next) {
+                                stack.push(next);
+                            }
+                        }
+                    }
+                }
+            } else {
+                err("/requires", "Expected object");
+            }
+        }
     } else {
         err("", "Expected JSON object");
     }
@@ -343,6 +401,21 @@ mod tests {
         assert_eq!(d[0].field, "/runtime");
         assert!(validate(br#"{"environment":"Bad Name"}"#).len() == 1);
         assert!(validate(br#"{"environment":"phx","tasks":{"build":[["x"]]}}"#).is_empty());
+    }
+    #[test]
+    fn requires_validation() {
+        let ok = br#"{"tasks":{"build":[["b"]],"test":[["t"]]},"requires":{"test":["build"]}}"#;
+        assert!(validate(ok).is_empty());
+        for bad in [
+            &br#"{"tasks":{"build":[["b"]]},"requires":{"test":["build"]}}"#[..],
+            br#"{"tasks":{"build":[["b"]],"test":[["t"]]},"requires":{"test":["nope"]}}"#,
+            br#"{"tasks":{"test":[["t"]]},"requires":{"test":["test"]}}"#,
+            br#"{"tasks":{"build":[["b"]],"test":[["t"]]},"requires":{"test":[],"build":["test"]}}"#,
+            br#"{"tasks":{"build":[["b"]],"test":[["t"]]},"requires":{"test":["build"],"build":["test"]}}"#,
+            br#"{"requires":[]}"#,
+        ] {
+            assert!(!validate(bad).is_empty(), "{}", String::from_utf8_lossy(bad));
+        }
     }
     #[test]
     fn paths() {

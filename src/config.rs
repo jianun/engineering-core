@@ -77,6 +77,10 @@ pub struct Config {
     pub execution: Execution,
     #[serde(default)]
     pub tasks: BTreeMap<String, Vec<CommandSpec>>,
+    /// `{"test": ["build"]}`: a result of the task counts as verification only if every
+    /// listed task was verified on the same code, before it. Used by `eng evidence`.
+    #[serde(default)]
+    pub requires: BTreeMap<String, Vec<String>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }

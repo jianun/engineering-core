@@ -303,6 +303,7 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
         ));
     }
     let mut tasks = Map::new();
+    let mut needs_build = false;
     let build_script = match opt(args, "--build-script") {
         Some(s) => Some(s.to_owned()),
         None if infer(&d).is_none() => choose_script(&d)?,
@@ -320,6 +321,8 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
             "build task runs {s} {place}; it is not treated as a test task"
         ));
     } else if let Some((t, why)) = infer(&d) {
+        // ctest runs the build output; cargo/gradle/maven tests build what they need.
+        needs_build = why == "CMakeLists.txt";
         tasks = t.as_object().cloned().unwrap_or_default();
         rationale.push(format!(
             "build/test tasks inferred from {why}; review before trusting"
@@ -327,6 +330,7 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
     }
     if let Some(s) = opt(args, "--test-script") {
         tasks.insert("test".into(), json!([script_argv(&d, s)?]));
+        needs_build = true;
     }
     if tasks.is_empty() {
         bail!("no build system detected and no scripts found; pass --build-script FILE");
@@ -347,6 +351,14 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
     if let Some(t) = opt(args, "--timeout") {
         let n: u64 = t.parse().context("--timeout expects seconds")?;
         config.insert("timeout_seconds".into(), json!(n));
+    }
+    if needs_build && tasks.contains_key("build") && tasks.contains_key("test") {
+        config.insert("requires".into(), json!({"test": ["build"]}));
+        rationale.push(
+            "test requires a verified build on the same code (it runs the build output); \
+             remove \"requires\" if your test builds by itself"
+                .into(),
+        );
     }
     config.insert("tasks".into(), Value::Object(tasks));
     let text = format!(

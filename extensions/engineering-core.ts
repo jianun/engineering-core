@@ -24,6 +24,14 @@ function engJson<T>(stdout: string): T | undefined {
   }
   return v as T;
 }
+// Human wording for a terminal run. Exit code 69 (EX_UNAVAILABLE) means a prerequisite such as
+// the test device is unavailable: reported as blocked, not as a code failure.
+function runVerdict(s: { status?: string; exit_code?: number }): string {
+  if (s.status === 'passed') return 'PASSED';
+  if (s.status === 'failed' && s.exit_code === 69) return 'BLOCKED (exit 69: a prerequisite is unavailable, e.g. the test device is offline; not a code failure)';
+  if (s.status === 'failed') return `FAILED (exit ${s.exit_code})`;
+  return (s.status ?? 'unknown').toUpperCase();
+}
 const text = (t: string, details: Record<string, unknown> = {}) => ({ content: [{ type: 'text' as const, text: t }], details });
 type Ctx = { cwd: string; hasUI: boolean; ui: { confirm(title: string, message: string): Promise<boolean> } };
 type EngContext = {
@@ -36,8 +44,10 @@ const WORKFLOW = `Workflow (classify the request first; classification never aut
 - Builds: use task_start. It returns immediately; the extension watches the run and posts its result into the conversation when it finishes. If the shared environment is busy, the run waits in a first-in-first-out queue (the footer shows its position) and starts by itself; its approval is re-checked when it starts. After task_start, tell the engineer the run ID and END YOUR TURN; do not call task_wait or poll task_status unless the engineer explicitly asks you to wait. engineering_task blocks Pi until the task ends: use it only for tasks known to take well under a minute.
 - review / design / explain / docs: read-only by default; no builds unless asked.
 - Never run configured build/test commands through bash. Never run \`eng trust\`, \`eng env attach\`, Docker lifecycle commands or SDK initialization yourself; ask the engineer.
-- A result counts only for the current code: any edit after a build invalidates it. workflow_status tells you which configured tasks cover the current code. A build script passing does not prove tests ran unless a test task ran.
-- Final report after changing code: what changed, then a "Verification" line per configured task taken from workflow_status: verified (run ID) / failed (run ID) / running (run ID) / blocked / not run / stale. Never call an uncertain or abandoned run a success, and never retry it automatically.`;
+- A result counts only for the current code: any edit after a build invalidates it. workflow_status tells you which configured tasks cover the current code. A build script passing does not prove tests ran unless a test task ran. When a test task is configured, the code is verified only after build AND test are verified.
+- Run the tasks in dependency order: workflow_status shows a task as \`unmet\` when it needs another task verified on the same code first (usually test needs build); run the required task first, then the dependent one, each via task_start (wait for the first result before starting the second). A test that ran before the build on the same code does not count.
+- \`blocked\` (a task exited with code 69) means a prerequisite is unavailable, for example the test device is offline. It is NOT a code failure: report it, ask the engineer to restore the prerequisite, and do not change code or retry in a loop.
+- Final report after changing code: what changed, then a "Verification" line per configured task taken from workflow_status: verified (run ID) / failed (run ID) / running (run ID) / blocked (say what is unavailable) / unmet (say what must run first) / not run / stale. Never call an uncertain or abandoned run a success, and never retry it automatically.`;
 
 export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------- context cache
@@ -80,7 +90,7 @@ export default function (pi: ExtensionAPI) {
         if (ACTIVE.includes(s.status ?? '')) continue;
         watched.delete(w.id);
         const ok = s.status === 'passed';
-        const verdict = ok ? 'PASSED' : s.status === 'failed' ? `FAILED (exit ${s.exit_code})` : (s.status ?? 'unknown').toUpperCase();
+        const verdict = runVerdict(s);
         if (uiCtx?.hasUI) uiCtx.ui.notify(`${w.task} ${w.id.slice(0, 8)}: ${verdict}`, ok ? 'info' : 'error');
         const tail = log.join('\n').trim();
         pi.sendMessage({
@@ -141,7 +151,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // ---------------------------------------------------------------- verification evidence
-  type TaskEvidence = { state: string; run_id?: string; status?: string; exit_code?: number | null };
+  type TaskEvidence = { state: string; run_id?: string; status?: string; exit_code?: number | null; unmet?: string[] };
   type Evidence = { fingerprint: string | null; verdict: string; tasks: Record<string, TaskEvidence>; note: string };
   async function evidence(cwd: string, signal?: AbortSignal): Promise<Evidence | undefined> {
     const r = await pi.exec(cli, ['--project', cwd, 'evidence', '--format', 'json'], { signal }).catch(() => undefined);
@@ -149,7 +159,7 @@ export default function (pi: ExtensionAPI) {
     return engJson<Evidence>(r.stdout);
   }
   const describe = (e: Evidence) => Object.entries(e.tasks)
-    .map(([t, v]) => `${t}: ${v.state.replace('_', ' ')}${v.run_id ? ` (run ${v.run_id.slice(0, 8)})` : ''}`).join('; ');
+    .map(([t, v]) => `${t}: ${v.state.replace('_', ' ')}${v.run_id ? ` (run ${v.run_id.slice(0, 8)})` : ''}${v.unmet?.length ? ` (needs ${v.unmet.join(', ')} verified first)` : ''}`).join('; ');
 
   // Fingerprint of the code when the engineer's request arrived. If the code changed during
   // the request and no configured build covers the result, remind once before Pi settles.
@@ -165,8 +175,8 @@ export default function (pi: ExtensionAPI) {
     return {
       entries: [...event.entries, {
         type: 'custom_message', customType: 'engineering-core-verification', display: true,
-        content: `Engineering Core: the code changed during this request, but no configured build covers the current code (${describe(e)}). ` +
-          'Either start the build now with task_start (then report the run ID and end your turn), or state explicitly in your report that the changes are NOT verified. Do not make further edits because of this reminder.',
+        content: `Engineering Core: the code changed during this request, but the configured build/test results do not cover the current code (${describe(e)}). ` +
+          'Either start the missing verification now with task_start (the build first, then the test if one is configured; report the run ID and end your turn), or state explicitly in your report that the changes are NOT verified. Do not make further edits because of this reminder.',
       }],
       continue: true,
     };
