@@ -161,15 +161,7 @@ fn try_locks(c: &Project) -> Result<Option<Vec<File>>> {
 /// Default time a queued run waits for the environment before giving up.
 const QUEUE_DEFAULT_SECS: u64 = 7200;
 fn created_key(s: &Value) -> (u64, String) {
-    (
-        s["created_ns"].as_u64().unwrap_or(
-            s["created"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_mul(1_000_000_000),
-        ),
-        s["id"].as_str().unwrap_or("").to_owned(),
-    )
+    crate::evidence::created_key(s)
 }
 /// Whether record `s` competes with `c` for the same project, build root or environment.
 fn conflicts(c: &Project, s: &Value) -> bool {
@@ -607,6 +599,9 @@ fn verdict(s: &Value) -> String {
     let code = s["exit_code"].as_i64();
     match s["status"].as_str().unwrap_or("?") {
         "passed" => "PASSED".into(),
+        "failed" if code == Some(crate::evidence::EX_UNAVAILABLE) => {
+            "BLOCKED (exit 69: a prerequisite is unavailable, e.g. the test device is offline; not a code failure)".into()
+        }
         "failed" => format!("FAILED (exit {})", code.unwrap_or(1)),
         "running" => "RUNNING".into(),
         "queued" => match s["queue"]["position"].as_u64() {
@@ -818,8 +813,15 @@ pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
                     .as_str()
                     .map(|i| format!("  run {}", &i[..i.len().min(8)]))
                     .unwrap_or_default();
+                let needs = r["unmet"]
+                    .as_array()
+                    .map(|u| {
+                        let names: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+                        format!("  (needs {} verified on this code first)", names.join(", "))
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "  {name:<10} {:<14}{run}",
+                    "  {name:<10} {:<14}{run}{needs}",
                     r["state"].as_str().unwrap_or("?")
                 );
             }

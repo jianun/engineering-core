@@ -82,42 +82,107 @@ pub fn fingerprint(c: &Project) -> Option<String> {
     Some(crate::context::digest(&input))
 }
 
+/// A task exiting with this code (EX_UNAVAILABLE) reports that a prerequisite is
+/// unavailable (for example the test device is offline). That is not a code failure.
+pub const EX_UNAVAILABLE: i64 = 69;
+
+/// Creation order of a run record: (nanoseconds, id).
+pub fn created_key(s: &Value) -> (u64, String) {
+    (
+        s["created_ns"].as_u64().unwrap_or(
+            s["created"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000),
+        ),
+        s["id"].as_str().unwrap_or("").to_owned(),
+    )
+}
+
+/// Tasks whose results decide the verdict; others (lint, coverage, ...) only matter when
+/// they fail, block or are still running.
+const GATING: &[&str] = &["build", "test"];
+
 /// Classify the newest run of each configured task against the current fingerprint.
+/// `runs` is newest first.
 pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
     let now = fingerprint(c);
+    let on_now = |r: &Value| now.is_some() && r["source_fingerprint"].as_str() == now.as_deref();
+    // Requirements a run did not meet: every required task needs a passed run on the very
+    // same code that was created before it (the dependent started after it finished,
+    // because runs of one environment are serialized in creation order).
+    let unmet_for = |r: &Value, task: &str| -> Vec<String> {
+        c.data
+            .requires
+            .get(task)
+            .map(|req| {
+                req.iter()
+                    .filter(|dep| {
+                        !runs.iter().any(|b| {
+                            b["task"] == dep.as_str()
+                                && b["status"] == "passed"
+                                && b["source_fingerprint"].is_string()
+                                && b["source_fingerprint"] == r["source_fingerprint"]
+                                && created_key(b) < created_key(r)
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let mut tasks = serde_json::Map::new();
     for name in c.data.task_names() {
-        // Prefer the newest run on exactly the current code (e.g. after reverting an
-        // edit); otherwise the newest run of the task, which is then stale.
+        // Prefer the newest run on exactly the current code whose requirements are met (e.g.
+        // after reverting an edit); then the newest on the current code; otherwise the
+        // newest run of the task, which is then stale.
         let of_task = || runs.iter().filter(|r| r["task"] == name.as_str());
-        let latest = of_task()
-            .find(|r| now.is_some() && r["source_fingerprint"].as_str() == now.as_deref())
+        let current: Vec<&Value> = of_task().filter(|r| on_now(r)).collect();
+        let latest = current
+            .iter()
+            .find(|r| unmet_for(r, &name).is_empty())
+            .or(current.first())
+            .copied()
             .or_else(|| of_task().next());
-        let row = match latest {
+        let mut row = match latest {
             None => json!({"state": "not_run"}),
             Some(r) => {
                 let status = r["status"].as_str().unwrap_or("");
-                let current = now.is_some() && r["source_fingerprint"].as_str() == now.as_deref();
                 let state = match status {
-                    "queued" | "running" | "cancelling" if current => "running",
+                    "queued" | "running" | "cancelling" if on_now(r) => "running",
                     "queued" | "running" | "cancelling" => "running_stale",
-                    _ if !current => "stale",
+                    _ if !on_now(r) => "stale",
                     "passed" => "verified",
+                    "failed" if r["exit_code"].as_i64() == Some(EX_UNAVAILABLE) => "blocked",
                     "failed" | "timeout" | "cancelled" => "failed",
                     _ => "blocked",
                 };
-                json!({"state": state, "run_id": r["id"], "status": status, "exit_code": r["exit_code"],
-                       "termination_reason": r["termination_reason"]})
+                let unmet = if matches!(state, "verified" | "failed" | "blocked") {
+                    unmet_for(r, &name)
+                } else {
+                    Vec::new()
+                };
+                let mut row = json!({"state": if unmet.is_empty() { state } else { "unmet" },
+                       "run_id": r["id"], "status": status, "exit_code": r["exit_code"],
+                       "termination_reason": r["termination_reason"]});
+                if !unmet.is_empty() {
+                    row["unmet"] = json!(unmet);
+                }
+                row
             }
         };
+        if let Some(req) = c.data.requires.get(&name) {
+            row["requires"] = json!(req);
+        }
         tasks.insert(name, row);
     }
     let states: Vec<&str> = tasks.values().filter_map(|t| t["state"].as_str()).collect();
-    let build = tasks
-        .get("build")
-        .and_then(|b| b["state"].as_str())
-        .unwrap_or("not_configured");
-    // Overall verdict for the current code, worst first.
+    let gating: Vec<&str> = GATING
+        .iter()
+        .filter_map(|g| tasks.get(*g).and_then(|t| t["state"].as_str()))
+        .collect();
+    // Overall verdict for the current code, worst first. "verified" needs every configured
+    // build/test task verified; a configured test that was never run is not verified.
     let verdict = if now.is_none() {
         "unknown"
     } else if states.contains(&"blocked") {
@@ -126,7 +191,7 @@ pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
         "failed"
     } else if states.iter().any(|s| s.starts_with("running")) {
         "running"
-    } else if build == "verified" && states.iter().all(|s| *s == "verified" || *s == "not_run") {
+    } else if !gating.is_empty() && gating.iter().all(|s| *s == "verified") {
         "verified"
     } else {
         "not_verified"
@@ -136,7 +201,7 @@ pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
         "verdict": verdict,
         "tasks": tasks,
         "note": if now.is_none() { "not a Git repository: results cannot be tied to the current code" }
-                else { "a result counts only if the run started on exactly the current code (tracked changes and untracked files, excluding the build root)" },
+                else { "a result counts only if the run started on exactly the current code (tracked changes and untracked files, excluding the build root); a task with requirements counts only if they were verified on that code before it" },
     })
 }
 
@@ -211,7 +276,10 @@ mod tests {
         let e = evaluate(&c, &runs);
         assert_eq!(e["tasks"]["build"]["state"], "verified");
         assert_eq!(e["tasks"]["test"]["state"], "not_run");
-        assert_eq!(e["verdict"], "verified");
+        assert_eq!(
+            e["verdict"], "not_verified",
+            "a configured test that never ran is not verified"
+        );
         let e = evaluate(
             &c,
             &[json!({"id":"b","task":"build","status":"passed","source_fingerprint":"old"})],
@@ -235,6 +303,124 @@ mod tests {
             &[json!({"id":"b","task":"build","status":"running","source_fingerprint":now})],
         );
         assert_eq!(e["verdict"], "running");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    fn repo(cfg: &str) -> (std::path::PathBuf, Project) {
+        let d = std::env::temp_dir().join(format!("eng-ev-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(d.join(".pi")).unwrap();
+        fs::write(d.join(".pi/engineering.json"), cfg).unwrap();
+        fs::write(d.join("a.c"), "int a;").unwrap();
+        sh(&d, &["init", "-q"]);
+        sh(
+            &d,
+            &["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"],
+        );
+        sh(
+            &d,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        );
+        let c = ctx(&d);
+        (d, c)
+    }
+    fn run(id: &str, task: &str, status: &str, ns: u64, fp: &str, code: Option<i64>) -> Value {
+        json!({"id":id,"task":task,"status":status,"created_ns":ns,"source_fingerprint":fp,"exit_code":code})
+    }
+
+    #[test]
+    fn a_task_counts_only_if_its_requirements_were_verified_before_it() {
+        let (d, c) =
+            repo(r#"{"tasks":{"build":[["b"]],"test":[["t"]]},"requires":{"test":["build"]}}"#);
+        let now = fingerprint(&c).unwrap();
+        let state = |runs: &[Value]| {
+            let e = evaluate(&c, runs);
+            (
+                e["tasks"]["test"]["state"].as_str().unwrap().to_owned(),
+                e["verdict"].as_str().unwrap().to_owned(),
+                e["tasks"]["test"]["unmet"].clone(),
+            )
+        };
+        // Test without any build: its result says nothing about the current binary.
+        let (st, verdict, unmet) = state(&[run("t1", "test", "passed", 20, &now, Some(0))]);
+        assert_eq!((st.as_str(), verdict.as_str()), ("unmet", "not_verified"));
+        assert_eq!(unmet, json!(["build"]));
+        // Build first, then test, on the same code: verified.
+        let ok = [
+            run("t1", "test", "passed", 20, &now, Some(0)),
+            run("b1", "build", "passed", 10, &now, Some(0)),
+        ];
+        assert_eq!(state(&ok).0, "verified");
+        assert_eq!(state(&ok).1, "verified");
+        // A build created after the test does not cover it (the test ran on an older binary).
+        let late = [
+            run("b1", "build", "passed", 30, &now, Some(0)),
+            run("t1", "test", "passed", 20, &now, Some(0)),
+        ];
+        assert_eq!(state(&late).0, "unmet");
+        // A build of different code does not count; neither does a failed build.
+        let other = [
+            run("t1", "test", "passed", 20, &now, Some(0)),
+            run("b1", "build", "passed", 10, "old", Some(0)),
+        ];
+        assert_eq!(state(&other).0, "unmet");
+        let broken = [
+            run("t1", "test", "passed", 20, &now, Some(0)),
+            run("b1", "build", "failed", 10, &now, Some(1)),
+        ];
+        assert_eq!(state(&broken).0, "unmet");
+        // A failing test on a stale binary is not evidence either.
+        assert_eq!(
+            state(&[run("t1", "test", "failed", 20, &now, Some(1))]).0,
+            "unmet"
+        );
+        // With the requirement met, a failure is a failure; exit 69 means "prerequisite
+        // unavailable" and is reported as blocked, never as a code failure.
+        let failed = [
+            run("t1", "test", "failed", 20, &now, Some(1)),
+            run("b1", "build", "passed", 10, &now, Some(0)),
+        ];
+        assert_eq!(
+            (state(&failed).0.as_str(), state(&failed).1.as_str()),
+            ("failed", "failed")
+        );
+        let blocked = [
+            run("t1", "test", "failed", 20, &now, Some(EX_UNAVAILABLE)),
+            run("b1", "build", "passed", 10, &now, Some(0)),
+        ];
+        assert_eq!(
+            (state(&blocked).0.as_str(), state(&blocked).1.as_str()),
+            ("blocked", "blocked")
+        );
+        // Only a build verified on the code, test never run: not verified.
+        let e = evaluate(&c, &[run("b1", "build", "passed", 10, &now, Some(0))]);
+        assert_eq!(e["verdict"], "not_verified");
+        assert_eq!(e["tasks"]["test"]["requires"], json!(["build"]));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn projects_without_a_test_task_verify_on_build_alone() {
+        let (d, c) = repo(r#"{"tasks":{"build":[["b"]],"lint":[["l"]]}}"#);
+        let now = fingerprint(&c).unwrap();
+        let e = evaluate(&c, &[run("b1", "build", "passed", 10, &now, Some(0))]);
+        assert_eq!(e["verdict"], "verified", "lint is not gating: {e}");
+        // ...but a failing lint still fails the verdict.
+        let e = evaluate(
+            &c,
+            &[
+                run("l1", "lint", "failed", 20, &now, Some(1)),
+                run("b1", "build", "passed", 10, &now, Some(0)),
+            ],
+        );
+        assert_eq!(e["verdict"], "failed");
         fs::remove_dir_all(d).unwrap();
     }
 }

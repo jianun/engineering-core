@@ -112,6 +112,41 @@ A separate **termination reason** says why the run ended:
 
 `exit_code` is only ever the program's own status.
 
+## Build and test as separate tasks
+
+A configured `test` task is part of the verdict: the code is verified only when `build` and `test` are both verified on the current code. If the test runs what the build produced, add `"requires": {"test": ["build"]}`: a test result then counts only if a build of the same code passed before it, so a test that ran against an old binary after an edit is shown as `unmet` instead of verified. A task that exits with **69** reports that a prerequisite is unavailable (for example the test device is offline): evidence shows `blocked`, and Pi reports it instead of changing code.
+
+### Examples
+
+**CMake.** `ctest` runs what the build produced, so `eng init` writes the requirement for you:
+
+```json
+{ "requires": { "test": ["build"] },
+  "tasks": {
+    "build": [["cmake", "-S", ".", "-B", "build"], ["cmake", "--build", "build"]],
+    "test":  [["ctest", "--test-dir", "build", "--output-on-failure"]] } }
+```
+
+**Rust.** A plain `cargo test` compiles what it needs, so `eng init` writes no requirement for Cargo projects. Add one when the test step uses the release binary, for example an end-to-end script:
+
+```json
+{ "requires": { "test": ["build"] },
+  "tasks": {
+    "build": [["cargo", "build", "--release"]],
+    "test":  [["cargo", "test"], ["./tests/e2e.sh"]] } }
+```
+
+**An unavailable prerequisite.** A test script reports "cannot run here" with exit code 69, so the result is `blocked` and not a code failure:
+
+```bash
+#!/usr/bin/env bash
+# tests/e2e.sh
+pg_isready -q -h localhost || { echo "database not reachable" >&2; exit 69; }
+./target/release/mytool --selftest
+```
+
+Check the effect with `eng evidence`: a test that was run before any build of the current code shows `unmet`, a test never run shows `not run`, and build then test on the same code gives the verdict `verified`.
+
 ## Safety model
 
 - **Approval scope.** Approval (`eng trust`) binds the exact configuration, the environment profile, and the contents of every file a task runs directly (listed as `trust_inputs`). Changing any of them requires approval again. Files those scripts call are not covered.

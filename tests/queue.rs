@@ -93,8 +93,12 @@ fn queued_runs_start_in_order_and_foreground_run_still_fails_fast() {
         .iter()
         .map(|t| s.start(&m, t, &[]))
         .collect();
-    s.until("t3 queued", 10, || {
-        s.status(&m, &ids[2])["queue"]["position"] == 3
+    // All three workers must have published their queue state (a later run can see an
+    // earlier one in the queue before that run's own worker has written its record).
+    s.until("all queued", 15, || {
+        ids.iter()
+            .all(|id| s.status(&m, id)["queue"]["position"].is_u64())
+            && s.status(&m, &ids[2])["queue"]["position"] == 3
     });
     // Queue information: position and who is being waited for.
     let q = s.status(&m, &ids[0]);
