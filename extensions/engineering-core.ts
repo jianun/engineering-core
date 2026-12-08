@@ -33,7 +33,7 @@ type EngContext = {
 
 const WORKFLOW = `Workflow (classify the request first; classification never authorizes mutation by itself):
 - implement / debug / refactor / test: understand the relevant code, state a short plan (request review first for concurrency, lifecycle, protocol or security changes), edit only within the request, then verify with the configured tasks. Read the log on failure; at most 3 repair attempts, then stop and report.
-- Builds: use task_start. It returns immediately; the extension watches the run and posts its result into the conversation when it finishes. After task_start, tell the engineer the run ID and END YOUR TURN; do not call task_wait or poll task_status unless the engineer explicitly asks you to wait. engineering_task blocks Pi until the task ends: use it only for tasks known to take well under a minute.
+- Builds: use task_start. It returns immediately; the extension watches the run and posts its result into the conversation when it finishes. If the shared environment is busy, the run waits in a first-in-first-out queue (the footer shows its position) and starts by itself; its approval is re-checked when it starts. After task_start, tell the engineer the run ID and END YOUR TURN; do not call task_wait or poll task_status unless the engineer explicitly asks you to wait. engineering_task blocks Pi until the task ends: use it only for tasks known to take well under a minute.
 - review / design / explain / docs: read-only by default; no builds unless asked.
 - Never run configured build/test commands through bash. Never run \`eng trust\`, \`eng env attach\`, Docker lifecycle commands or SDK initialization yourself; ask the engineer.
 - A result counts only for the current code: any edit after a build invalidates it. workflow_status tells you which configured tasks cover the current code. A build script passing does not prove tests ran unless a test task ran.
@@ -53,7 +53,7 @@ export default function (pi: ExtensionAPI) {
   // task_start returns at once; this watcher polls the CLI (read-only) and posts the
   // result into the conversation, so Pi is never blocked waiting for a build.
   type UiCtx = { hasUI: boolean; ui: { setStatus(key: string, text: string | undefined): void; notify(message: string, type?: 'info' | 'warning' | 'error'): void } };
-  type Watched = { id: string; task: string; cwd: string; since: number };
+  type Watched = { id: string; task: string; cwd: string; since: number; queued?: number };
   const watched = new Map<string, Watched>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
@@ -62,7 +62,7 @@ export default function (pi: ExtensionAPI) {
   const age = (ms: number) => { const s = Math.floor(ms / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`; };
   function render() {
     if (!uiCtx?.hasUI) return;
-    const items = [...watched.values()].map(w => `⏳ ${w.task} ${w.id.slice(0, 8)} ${age(Date.now() - w.since)}`);
+    const items = [...watched.values()].map(w => `${w.queued ? `⏸ queued #${w.queued}` : '⏳'} ${w.task} ${w.id.slice(0, 8)} ${age(Date.now() - w.since)}`);
     uiCtx.ui.setStatus('engineering-core', items.length ? items.join('  ') : undefined);
   }
   async function poll() {
@@ -72,8 +72,9 @@ export default function (pi: ExtensionAPI) {
       for (const w of [...watched.values()]) {
         const r = await pi.exec(cli, ['--project', w.cwd, 'status', w.id, '--tail', '40', '--format', 'json']).catch(() => undefined);
         if (!r || r.code !== 0) continue;
-        const s = engJson<{ status?: string; exit_code?: number; created?: number; log_tail?: string[] }>(r.stdout);
+        const s = engJson<{ status?: string; exit_code?: number; created?: number; log_tail?: string[]; queue?: { position?: number } | null }>(r.stdout);
         if (!s) continue;
+        w.queued = s.status === 'queued' ? (s.queue?.position ?? 1) : undefined;
         // Enveloped output carries the log tail as data; older output prints it after the JSON line.
         const log = s.log_tail ?? r.stdout.split('\n').slice(1);
         if (ACTIVE.includes(s.status ?? '')) continue;
@@ -260,12 +261,12 @@ export default function (pi: ExtensionAPI) {
     const r=await pi.exec(cli,['--project',ctx.cwd,'run',params.task,'--expected-digest',a.digest,'--tail','60'],{signal});
     return text(out(r),{exitCode:r.code});
   }});
-  pi.registerTool({name:'task_start',label:'Start task',description:'Start an approved configured task in the background and return immediately. The extension watches it and posts the result into the conversation when it finishes, so tell the engineer the run ID and end your turn; do not call task_wait unless asked to wait. If the project or shared environment is busy or the start fails, the error is reported immediately.',parameters:Type.Object({task:Type.String({pattern:TASK})}),async execute(_id,params,signal,_update,ctx){
+  pi.registerTool({name:'task_start',label:'Start task',description:'Start an approved configured task in the background and return immediately. The extension watches it and posts the result into the conversation when it finishes, so tell the engineer the run ID and end your turn; do not call task_wait unless asked to wait. If the project or shared environment is busy, the task waits in a first-in-first-out queue and starts automatically (its approval is re-checked then); a start that cannot be accepted is reported immediately.',parameters:Type.Object({task:Type.String({pattern:TASK})}),async execute(_id,params,signal,_update,ctx){
     const a=await approve('Start task',params.task,signal,ctx); if(a.error) return a.error;
     const r=await pi.exec(cli,['--project',ctx.cwd,'start',params.task,'--expected-digest',a.digest],{signal});
     let id='';
     try { id=JSON.parse(r.stdout.split('\n')[0]).id ?? ''; } catch { id=''; /* start failed: reported below */ }
-    if(r.code===0 && id){ watch(id,params.task,ctx.cwd,ctx); return text(`Started ${params.task} as run ${id}. It runs in the background; its result will be posted here when it finishes (footer shows progress).`,{exitCode:0,run_id:id}); }
+    if(r.code===0 && id){ watch(id,params.task,ctx.cwd,ctx); return text(`Started ${params.task} as run ${id}. It runs in the background (or waits in the queue if the environment is busy); its result will be posted here when it finishes (footer shows progress).`,{exitCode:0,run_id:id}); }
     return text(out(r),{exitCode:r.code});
   }});
   pi.registerTool({name:'task_list',label:'Task history',description:'Recent runs of this project (newest first)',parameters:Type.Object({limit:Type.Optional(Type.Integer({minimum:1,maximum:50})),status:Type.Optional(Type.Union(['running','failed','passed'].map(x=>Type.Literal(x))))}),async execute(_id,params,signal,_update,ctx){

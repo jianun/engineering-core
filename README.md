@@ -46,7 +46,7 @@ eng trust
 Every module under the checkout shares the attached environment:
 
 - The SDK is initialized once, in your own terminal; eng never runs `lunch` and never starts, stops or restarts containers.
-- Modules in one environment build one at a time. A second build fails with "busy" instead of running in parallel.
+- Modules in one environment build one at a time. A background run (`eng start`, Pi) that finds the environment busy waits in a first-in-first-out queue and starts by itself; a foreground `eng run` fails at once with "busy" unless you add `--queue`.
 - When the container restarts or you redo envsetup/lunch, run `eng env attach NAME` again.
 
 A module's configuration (`.pi/engineering.json`) is typically two lines:
@@ -68,7 +68,7 @@ A module's configuration (`.pi/engineering.json`) is typically two lines:
 
 | Command | Purpose |
 |---|---|
-| `eng run build` / `eng start build [--follow]` | Foreground (blocks; Ctrl-C cancels) / background run |
+| `eng run build [--queue]` / `eng start build [--follow]` | Foreground (blocks; Ctrl-C cancels; fails when busy unless `--queue`) / background run (queues when busy; `--queue-timeout N`, default 7200 s, or `--no-queue`) |
 | `eng status latest`, `eng list [--all\|--running\|--failed\|--passed]` | State and history; selectors: full ID, 8+ char prefix, `latest` |
 | `eng log latest [--follow] [--tail N]`, `eng wait latest` | Logs (follow is live; Ctrl-C stops the viewer only) |
 | `eng cancel latest`, `eng recover ID` | Cancellation; conservative recovery of unresolved runs |
@@ -97,6 +97,7 @@ Output depends on where it goes:
 The **status** of a run is one of:
 
 - `passed`: the only success
+- `queued`: waiting for the environment (`queue.position`, `queue.blocked_by`); not started yet
 - `failed`, `timeout`, `cancelled`
 - `uncertain` or `abandoned`: termination could not be proven, for example because the runner or worker died. These **block** new runs in the same module or environment until a person investigates. `eng recover` resolves only runs where nothing was started.
 
@@ -107,6 +108,7 @@ A separate **termination reason** says why the run ended:
 - `orphaned`: processes outlived the command
 - `rejected`: the runner refused the request
 - `runner_lost`: the runner's heartbeat stopped
+- `queue_timeout`: gave up waiting in the queue; nothing was started
 
 `exit_code` is only ever the program's own status.
 
