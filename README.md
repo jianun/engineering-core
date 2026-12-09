@@ -76,6 +76,7 @@ A module's configuration (`.pi/engineering.json`) is typically two lines:
 | `eng env list\|status\|logs\|stop [NAME]` | Environments and runner health |
 | `eng config show\|explain`, `eng validate`, `eng doctor` | Effective configuration with provenance; static and runtime checks |
 | `eng migrate`, `eng history clean`, `eng agents status\|diff\|upgrade` | Upgrade old configs, prune history, manage AGENTS blocks |
+| `eng init --build-cmd "…" --test-cmd "…"`, `eng env stage NAME`, `eng setup --profile NAME` | Tasks from command lines (`helper:NAME` runs a staged helper script); copy helper scripts into an environment; install a platform profile |
 
 Output depends on where it goes:
 
@@ -146,6 +147,10 @@ pg_isready -q -h localhost || { echo "database not reachable" >&2; exit 69; }
 ```
 
 Check the effect with `eng evidence`: a test that was run before any build of the current code shows `unmet`, a test never run shows `not run`, and build then test on the same code gives the verdict `verified`.
+
+## Platform profiles
+
+The core knows nothing about adb, `mm` or other platform tools. Platform specifics are optional **profiles** made of helper scripts: `eng setup --profile NAME` installs them into `~/.config/engineering-core/helpers/`, and `eng env attach|register|stage` copies helpers into the environment (private, under your checkout, covered by the approval) so tasks can run them with `helper:NAME`. Available profile: [android](docs/profiles/android.md), a device-test script that returns the test's real exit status and exit 69 when the device is unavailable. You can add your own helpers to the same directory.
 
 ## Safety model
 

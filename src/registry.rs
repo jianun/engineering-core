@@ -399,7 +399,83 @@ fn attach_instructions(p: &Profile) -> String {
     format!("In {place}, run:\n\n    bash {rs}/bin/eng-attach.sh {rs}\n")
 }
 
-fn stage(shared: &Path) -> Result<()> {
+/// Names the runner scripts use in `bin/`; a helper may not replace them.
+const RESERVED: [&str; 3] = [
+    "engineering-runner.sh",
+    "engineering-runner-worker.sh",
+    "eng-attach.sh",
+];
+const HELPER_MAX_BYTES: u64 = 1024 * 1024;
+const HELPER_MANIFEST: &str = ".helpers";
+
+pub fn helper_name_ok(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
+        && !RESERVED.contains(&n)
+}
+
+/// Directory the user (or an installed profile) keeps helper scripts in.
+pub fn helpers_dir() -> Result<PathBuf> {
+    Ok(util::config_dir()?.join("helpers"))
+}
+
+/// Copy the helper scripts from `~/.config/engineering-core/helpers/` into the
+/// environment's `bin/` (private, 0700), so tasks can run them inside the container.
+/// Symlinks, oversized files and unsafe names are skipped with a warning. Helpers staged
+/// earlier and since removed are deleted again (only those recorded in the manifest).
+fn stage_helpers(bin: &Path) -> Result<Vec<String>> {
+    let mut staged = Vec::new();
+    let src = helpers_dir()?;
+    if let Ok(rd) = fs::read_dir(&src) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for n in names {
+            let path = src.join(&n);
+            let md = fs::symlink_metadata(&path)?;
+            if !helper_name_ok(&n) {
+                if !n.starts_with('.') {
+                    eprintln!("warning: helper {n} skipped (unsafe or reserved name)");
+                }
+            } else if !md.is_file() {
+                eprintln!(
+                    "warning: helper {n} skipped (not a regular file; symlinks are not followed)"
+                );
+            } else if md.len() > HELPER_MAX_BYTES {
+                eprintln!("warning: helper {n} skipped (larger than 1 MiB)");
+            } else {
+                atomic_write(&bin.join(&n), &fs::read(&path)?, 0o700)?;
+                staged.push(n);
+            }
+        }
+    }
+    let manifest = bin.join(HELPER_MANIFEST);
+    if let Ok(old) = fs::read_to_string(&manifest) {
+        for n in old
+            .lines()
+            .filter(|n| helper_name_ok(n) && !staged.iter().any(|s| s == n))
+        {
+            let p = bin.join(n);
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    atomic_write(
+        &manifest,
+        format!("{}\n", staged.join("\n")).as_bytes(),
+        0o600,
+    )?;
+    Ok(staged)
+}
+
+fn stage(shared: &Path) -> Result<Vec<String>> {
     private_dir(shared)?;
     let bin = shared.join("bin");
     private_dir(&bin)?;
@@ -413,7 +489,7 @@ fn stage(shared: &Path) -> Result<()> {
     ] {
         atomic_write(&bin.join(n), body.as_bytes(), 0o700)?;
     }
-    Ok(())
+    stage_helpers(&bin)
 }
 
 fn canon(s: &str) -> Result<PathBuf> {
@@ -539,7 +615,7 @@ fn attach(name: &str, project: &Path, args: &[String]) -> Result<i32> {
     let created_parent = shared
         .parent()
         .is_some_and(|p| p.file_name() == Some(".eng-mailbox".as_ref()) && !p.exists());
-    stage(&shared)?;
+    let helpers = stage(&shared)?;
     if created_parent {
         let _ = fs::write(shared.parent().unwrap().join(".gitignore"), "*\n");
     }
@@ -556,6 +632,9 @@ fn attach(name: &str, project: &Path, args: &[String]) -> Result<i32> {
     println!("  host root     {}", tilde(&host_root));
     println!("  runtime root  {}", profile.runtime_root);
     println!("  mailbox       {}", tilde(&shared));
+    if !helpers.is_empty() {
+        println!("  helpers       {}", helpers.join(", "));
+    }
     if let Some(c) = &container {
         println!("  container     {} ({})", c.name, &c.id[..12]);
     }
@@ -707,11 +786,15 @@ fn register(name: &str, args: &[String]) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&p)?);
         return Ok(0);
     }
+    let mut helpers = Vec::new();
     if let Some(s) = &p.shared_dir {
-        stage(Path::new(s))?;
+        helpers = stage(Path::new(s))?;
     }
     let path = publish(&p)?;
     println!("Registered environment {name}: {}", tilde(&path));
+    if !helpers.is_empty() {
+        println!("Staged helpers: {}", helpers.join(", "));
+    }
     if p.execution == "persistent" {
         println!("Start its runner in the terminal where your build setup (envsetup/lunch) is done:\n\n    bash {}/bin/engineering-runner.sh start {}\n", p.runtime_shared_dir.as_deref().unwrap(), p.runtime_shared_dir.as_deref().unwrap());
         println!("(or use `eng env attach {name}` for a verified handshake)");
@@ -813,6 +896,7 @@ fn profile_action(p: &Profile, action: &str, args: &[String]) -> Result<i32> {
 
 const USAGE: &str = "eng env attach NAME [--container C] [--host-root PATH] [--runtime-root PATH] [--no-docker] [--no-wait|--verify] [--dry-run]
 eng env register NAME --host-root PATH [--runtime-root PATH] [--container C] [--execution direct|persistent] [--setup FILE] [--mailbox PATH]
+eng env stage NAME                 (re-copy helper scripts from ~/.config/engineering-core/helpers/ into the environment)
 eng env list [--format json]
 eng env show|status|logs|stop|start|restart [NAME] [--format json]
 eng env remove NAME";
@@ -832,6 +916,29 @@ pub fn dispatch(project: &Path, args: &[String]) -> Result<i32> {
         "list" => print_list(rest),
         "attach" => attach(name.context("missing environment name")?, project, rest),
         "register" => register(name.context("missing environment name")?, rest),
+        "stage" => {
+            let n = name.context("missing environment name")?;
+            let (p, _, _) = load(n)?;
+            let shared = p
+                .shared_dir
+                .as_deref()
+                .context("a direct environment has no mailbox to stage helpers into")?;
+            let helpers = stage(Path::new(shared))?;
+            if helpers.is_empty() {
+                println!(
+                    "No helpers in {} (nothing staged). Runner scripts are up to date.",
+                    tilde(&helpers_dir()?)
+                );
+            } else {
+                println!(
+                    "Staged {} helper(s) into {}/bin: {}",
+                    helpers.len(),
+                    tilde(Path::new(shared)),
+                    helpers.join(", ")
+                );
+            }
+            Ok(0)
+        }
         "remove" => {
             let n = name.context("missing environment name")?;
             let path = profile_path(n)?;

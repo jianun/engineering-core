@@ -21,7 +21,7 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -yq shellcheck
           shellcheck --version
-          shellcheck scripts/*.sh tests/runner-smoke.sh
+          shellcheck scripts/*.sh profiles/*/helpers/*.sh tests/runner-smoke.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 22

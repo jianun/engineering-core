@@ -1,6 +1,6 @@
 //! `eng setup` and `eng agents`: embedded, versioned assets installed idempotently.
 //! User-modified files are never overwritten; replacements are backed up first.
-use crate::util::{self, atomic_write, flag, json_format, private_dir, sha, tilde};
+use crate::util::{self, atomic_write, flag, json_format, opt, private_dir, sha, tilde};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -33,6 +33,26 @@ const MODELS: &str = include_str!("../config/models.example.json");
 const ROUTING: &str = include_str!("../config/routing.example.json");
 pub const GLOBAL_AGENTS: &str = include_str!("../templates/agents/global.AGENTS.md");
 pub const PROJECT_AGENTS: &str = include_str!("../templates/agents/project.AGENTS.md");
+
+/// Optional profiles: helper scripts for one platform, installed on request
+/// (`eng setup --profile NAME`) so the core stays platform-neutral.
+const PROFILES: &[&str] = &["android"];
+const ANDROID_DEVICE_TEST: &str = include_str!("../profiles/android/helpers/eng-device-test.sh");
+
+fn profile_assets(name: &str) -> Result<Vec<Asset>> {
+    let helpers = crate::registry::helpers_dir()?;
+    match name {
+        "android" => Ok(vec![Asset {
+            dest: helpers.join("eng-device-test.sh"),
+            body: ANDROID_DEVICE_TEST,
+            mode: 0o700,
+        }]),
+        _ => bail!(
+            "unknown profile {name:?}; available: {}",
+            PROFILES.join(", ")
+        ),
+    }
+}
 
 struct Asset {
     dest: PathBuf,
@@ -317,7 +337,12 @@ pub fn setup(args: &[String]) -> Result<i32> {
         private_dir(&util::config_dir()?.join("trust"))?;
         private_dir(&util::state_dir()?)?;
     }
-    for a in assets()? {
+    let profile = opt(args, "--profile");
+    let mut all_assets = assets()?;
+    if let Some(p) = profile {
+        all_assets.extend(profile_assets(p)?);
+    }
+    for a in all_assets {
         let (action, note) = asset_plan(&a, &manifest, upgrade)?;
         let key = a.dest.display().to_string();
         if !dry {
@@ -395,6 +420,11 @@ pub fn setup(args: &[String]) -> Result<i32> {
             );
         }
         println!("  eng        {path_note}");
+        if let Some(p) = profile {
+            println!(
+                "\nProfile {p} installed. Copy its helper scripts into an environment with\n    eng env stage NAME\n(attaching an environment does this as well), then see docs/profiles/{p}.md."
+            );
+        }
         print!("{NEXT_STEPS}");
     }
     Ok(if deps[0].1 { 0 } else { 1 })
