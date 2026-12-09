@@ -1,6 +1,31 @@
-# Migrating to 1.4.0
+# Migration
 
-## From 1.3.x (1.3.5 to 1.3.7)
+## From 1.4.0 to 1.5.0
+
+1. **Check nothing is running.** `eng list --all --running` should list nothing (queued runs count as running).
+2. **Install and refresh.**
+   ```bash
+   cargo install --locked --path . --force
+   eng setup --upgrade      # refreshes unmodified assets and the managed AGENTS block; edited files get a *.eng-new proposal
+   ```
+   Then run `/reload` in Pi. The runner scripts did not change, so **no re-attach is needed**, and existing approvals stay valid.
+3. **Optional: a platform profile.** For Android device tests: `eng setup --profile android`, then `eng env stage NAME` (see `docs/profiles/android.md`).
+4. **Modules with a test task.** Existing configurations keep working. To make a test count only after a build of the same code, add `"requires": {"test": ["build"]}` (or re-create the configuration with `eng init`), then check `eng evidence`.
+
+### Behavior changes to be aware of
+
+- **Busy environment:** `eng start` (and Pi's `task_start`) now wait in a first-in-first-out queue instead of failing; the approval is re-verified when the run starts. `eng run` still fails at once unless `--queue` is given. A run waiting in the queue has status `queued` (it appears in `eng list --running`).
+- **Verdict with a test task:** `eng evidence` (and Pi's verification report) reports `verified` only when every configured `build` and `test` task is verified on the current code; before, a configured test that was never run did not prevent `verified`. A project with only a `build` task behaves as before.
+- **Exit code 69 means blocked:** a task that exits with 69 is reported as `blocked` (a prerequisite such as the test device is unavailable), not as a code failure.
+- **`requires`:** a task with requirements counts only if each required task passed on the same code before it; otherwise it is shown as `unmet`.
+- **Coverage:** a `coverage` task is reported next to the verdict and never changes it.
+- **Pi:** it runs build, then test, in order; it runs coverage only when you ask.
+
+### Rolling back to 1.4.0
+
+Wait until no run is queued or running, then reinstall the previous `eng`. A 1.4.0 `eng` ignores the `requires` setting and runs every task normally, but it does not understand `queued` runs (let them finish or cancel them first), `eng evidence` no longer reports `unmet` or `blocked`, and the `helper:` tasks written by `eng init` still work because they are ordinary commands.
+
+## From 1.3.x (1.3.5 to 1.3.7) to 1.4.0
 
 1. **Check nothing is running.** Run `eng list --all --running`; it should list nothing. Wait for or cancel active runs, and resolve any `uncertain`/`abandoned` ones first.
 2. **Install and set up.**
@@ -29,8 +54,6 @@
 - **`exit_code`:** it is `null` for timeouts, cancellations and unconfirmed runs. The CLI exit statuses are unchanged.
 - **Pre-dispatch runner checks:** when the runner is not running or its heartbeat is stale, the run is recorded as `failed`, not `uncertain`, and no longer blocks the environment.
 - **Runner lost mid-run:** if the runner's heartbeat stops during a run, the host reports `runner_lost` within about 15 s instead of waiting for the task timeout.
-- **Verdict with a test task:** `eng evidence` (and Pi's verification report) now reports `verified` only when every configured `build` and `test` task is verified on the current code; before, a configured test that was never run did not prevent `verified`. Exit code 69 is reported as `blocked`.
-- **Busy environment:** `eng start` (and Pi's `task_start`) now queue behind the running task instead of failing; the approval is re-verified when the run starts. `eng run` still fails at once unless `--queue` is given.
 - **`eng list` scope:** it now shows the current project by default; use `--all` for every project.
 - **Selectors:** `status`/`log`/`wait`/`cancel` accept `latest` and ID prefixes of 8 or more characters.
 - **`--format json`:** it now returns the versioned envelope (`schema_version`, `ok`, `data`, `diagnostics`) for every command. Scripts that used `--format json` with `status`, `list`, `wait` or `env status` must read `data`. `validate --format json` also keeps its 1.3 top-level `valid`/`file`/`diagnostics` keys. Output without `--format json` is unchanged.

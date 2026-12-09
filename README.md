@@ -1,4 +1,4 @@
-# Engineering Core 1.4.0
+# Engineering Core 1.5.0
 
 Engineering Core is a local control plane for AI-assisted development with [Pi](https://github.com/earendil-works). Pi reads requirements and edits code. Engineering Core (`eng`) resolves the project, runs the configured builds and tests in the right environment, records evidence, and enforces approval. The main use case is an AOSP C++ module built in an existing Docker container whose build environment was set up interactively (`source build/envsetup.sh && lunch …`). Plain host projects (Cargo, CMake, Gradle, Maven) work too.
 
@@ -178,7 +178,7 @@ CI (`.github/workflows/ci.yml`) runs the same gate on Linux, plus an information
 ## Documentation
 
 - [Migration from 1.3.x](MIGRATION.md)
-- [1.4.0 user guide](docs/V1.4.0.md)
+- [User guide](docs/USER-GUIDE.md)
 - [Design specification](docs/Engineering-Core-v1.4-Design.md)
 - [Changelog](CHANGELOG.md)
 - Earlier release notes: `docs/V1.3.*.md`, `docs/BETA*.md`, `docs/BASELINE-UPGRADE.md`
