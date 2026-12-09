@@ -1,5 +1,9 @@
 # Migration
 
+## From 1.5.0 to 1.5.1
+
+Reinstall (`cargo install --locked --path . --force`); nothing else is needed. A run that 1.5.0 recorded as `uncertain` / `runner_lost` although its build finished is resolved by `eng status ID` (or `eng recover ID`, or simply the next run): the runner's own report of the job is adopted. If its job really never reported (the runner or the container died), it stays `uncertain` and still needs investigation.
+
 ## From 1.4.0 to 1.5.0
 
 1. **Check nothing is running.** `eng list --all --running` should list nothing (queued runs count as running).
@@ -53,7 +57,7 @@ Wait until no run is queued or running, then reinstall the previous `eng`. A 1.4
 - **Exit codes 124, 125 and 130:** a program that really exits with one of them is now reported as `failed` with that code, not as timeout, uncertain or cancelled. Use `termination_reason` to see why a run ended.
 - **`exit_code`:** it is `null` for timeouts, cancellations and unconfirmed runs. The CLI exit statuses are unchanged.
 - **Pre-dispatch runner checks:** when the runner is not running or its heartbeat is stale, the run is recorded as `failed`, not `uncertain`, and no longer blocks the environment.
-- **Runner lost mid-run:** if the runner's heartbeat stops during a run, the host reports `runner_lost` within about 15 s instead of waiting for the task timeout.
+- **Runner lost mid-run:** if the runner is gone during a run, the host reports `runner_lost` (within seconds since 1.5.1; 1.4.0 and 1.5.0 used 15 s of heartbeat silence alone, which wrongly fired on a busy but alive runner) instead of waiting for the task timeout.
 - **`eng list` scope:** it now shows the current project by default; use `--all` for every project.
 - **Selectors:** `status`/`log`/`wait`/`cancel` accept `latest` and ID prefixes of 8 or more characters.
 - **`--format json`:** it now returns the versioned envelope (`schema_version`, `ok`, `data`, `diagnostics`) for every command. Scripts that used `--format json` with `status`, `list`, `wait` or `env status` must read `data`. `validate --format json` also keeps its 1.3 top-level `valid`/`file`/`diagnostics` keys. Output without `--format json` is unchanged.

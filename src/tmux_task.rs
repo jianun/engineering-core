@@ -56,8 +56,51 @@ pub fn doctor(c: &Project) -> Result<()> {
     }
     Ok(())
 }
-/// A runner whose heartbeat is older than this is considered lost.
-const RUNNER_LOST: Duration = Duration::from_secs(15);
+/// Heartbeat silence after which the host starts to doubt the runner and checks its lock.
+const HEARTBEAT_QUIET: Duration = Duration::from_secs(5);
+/// Silence after which a runner whose lock cannot be checked counts as lost (override with
+/// ENG_RUNNER_LOST_SECS). The lock is the reliable signal. The heartbeat alone is not: a heavy
+/// build can starve the runner's heartbeat for tens of seconds while the runner is alive.
+fn lost_fallback() -> Duration {
+    Duration::from_secs(
+        std::env::var("ENG_RUNNER_LOST_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60),
+    )
+}
+
+/// Whether a runner holds `runner.lock`: it takes the lock when it starts and keeps it for its
+/// whole life, and its jobs do not inherit it. `None` when the lock file cannot be checked.
+/// The probe takes a shared lock for an instant, so it is only used when the heartbeat is quiet.
+pub fn runner_lock_held(dir: &std::path::Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let f = fs::File::open(dir.join("runner.lock")).ok()?;
+    let fd = f.as_raw_fd();
+    if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        return Some(false);
+    }
+    (std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(true)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Judgement {
+    Alive,
+    Lost,
+    Unsure,
+}
+/// Is the runner alive? `silent`: time since its last heartbeat (`None`: no heartbeat file).
+/// `lock`: whether its lock is held (`None`: cannot be checked).
+pub fn judge(silent: Option<Duration>, lock: Option<bool>, fallback: Duration) -> Judgement {
+    match (silent, lock) {
+        (Some(s), _) if s <= HEARTBEAT_QUIET => Judgement::Alive,
+        (_, Some(true)) => Judgement::Alive,
+        (_, Some(false)) => Judgement::Lost,
+        (Some(s), None) if s <= fallback => Judgement::Unsure,
+        _ => Judgement::Lost,
+    }
+}
 
 /// Terminal outcome of a mailbox run. `exit_code` is the program's real status, or
 /// `None` when the runner (not the program) ended it.
@@ -174,7 +217,7 @@ fn publish_v1(
     Ok(())
 }
 
-fn parse_v2(raw: &str, id: &str, generation: &str, user_cancel: bool) -> Outcome {
+pub(crate) fn parse_v2(raw: &str, id: &str, generation: &str, user_cancel: bool) -> Outcome {
     let v: serde_json::Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(_) => {
@@ -272,6 +315,8 @@ pub fn execute(
     let mut offset = 0;
     let mut stop_at = None;
     let mut user_cancel = false;
+    let mut probed: Option<Instant> = None;
+    let mut noted = false;
     let result_file = run.join(if gen.is_some() {
         "result.json"
     } else {
@@ -306,38 +351,63 @@ pub fn execute(
             fs::write(run.join("cancel"), b"")?;
             stop_at = Some(Instant::now());
         }
-        // The runner touches its heartbeat at least every 0.2 s, also while a job runs.
-        let silent = fs::metadata(dir.join("heartbeat"))
+        // The runner touches its heartbeat at least every 0.2 s, also while a job runs. A quiet
+        // heartbeat alone proves nothing (a heavy build can starve it); the runner's lock does.
+        let quiet = fs::metadata(dir.join("heartbeat"))
             .and_then(|m| m.modified())
             .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_none_or(|age| age > RUNNER_LOST);
-        if silent && start.elapsed() > RUNNER_LOST && !result_file.exists() {
-            // Withdraw an unclaimed request atomically: the runner claims by the same rename,
-            // so exactly one of us succeeds. If we win, nothing was started.
-            // Legacy v1 runners claim with `touch`, so withdrawal is only race-free with v2.
-            if gen.is_some() && fs::rename(run.join("request"), run.join("withdrawn")).is_ok() {
-                writeln!(
-                    log,
-                    "[eng] runner lost before the job started; nothing was executed"
-                )?;
-                return Ok(Outcome::new(
-                    "failed",
-                    None,
-                    "runner_lost",
-                    Some("runner stopped before starting the job; nothing was executed".into()),
-                ));
+            .and_then(|t| t.elapsed().ok());
+        if start.elapsed() > HEARTBEAT_QUIET
+            && !result_file.exists()
+            && quiet.is_none_or(|q| q > HEARTBEAT_QUIET)
+            && probed.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1))
+        {
+            probed = Some(Instant::now());
+            let lock = runner_lock_held(&dir);
+            let silent_for = quiet.map_or("no heartbeat file".to_owned(), |q| {
+                format!("silent for {}s", q.as_secs())
+            });
+            match judge(quiet, lock, lost_fallback()) {
+                Judgement::Alive => {
+                    if !noted {
+                        noted = true;
+                        writeln!(log, "[eng] runner heartbeat is quiet ({silent_for}) but the runner is alive (its lock is held); it is busy or starved. Still waiting")?;
+                    }
+                }
+                Judgement::Unsure => {}
+                Judgement::Lost => {
+                    let why = match lock {
+                        Some(false) => "its lock is free",
+                        _ => "its lock could not be checked",
+                    };
+                    // Withdraw an unclaimed request atomically: the runner claims by the same
+                    // rename, so exactly one of us succeeds. If we win, nothing was started.
+                    // Legacy v1 runners claim with `touch`, so withdrawal is only race-free with v2.
+                    if gen.is_some()
+                        && fs::rename(run.join("request"), run.join("withdrawn")).is_ok()
+                    {
+                        writeln!(log, "[eng] runner lost before the job started ({silent_for}, {why}); nothing was executed")?;
+                        return Ok(Outcome::new(
+                            "failed",
+                            None,
+                            "runner_lost",
+                            Some(
+                                "runner stopped before starting the job; nothing was executed"
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    writeln!(log, "[eng] runner lost while the job was running ({silent_for}, {why}); the command may still be running in the environment")?;
+                    return Ok(Outcome::new(
+                        "uncertain",
+                        None,
+                        "runner_lost",
+                        Some(
+                            "runner lost during the job; its processes may still be running".into(),
+                        ),
+                    ));
+                }
             }
-            writeln!(log, "[eng] runner heartbeat lost while the job was running; the command may still be running in the environment")?;
-            return Ok(Outcome::new(
-                "uncertain",
-                None,
-                "runner_lost",
-                Some(
-                    "runner heartbeat lost during the job; its processes may still be running"
-                        .into(),
-                ),
-            ));
         }
         if stop_at.is_some_and(|t| t.elapsed() > Duration::from_secs(12)) {
             return Ok(Outcome::new(
@@ -413,5 +483,53 @@ mod tests {
             "uncertain"
         );
         assert_eq!(parse_v2("garbage", ID, "g1", false).status, "uncertain");
+    }
+
+    #[test]
+    fn a_quiet_heartbeat_alone_never_makes_a_runner_lost() {
+        let secs = Duration::from_secs;
+        let fb = secs(60);
+        // A fresh heartbeat is alive whatever the lock says.
+        assert_eq!(judge(Some(secs(1)), Some(false), fb), Judgement::Alive);
+        // Quiet for minutes, but the runner holds its lock: alive (busy or starved).
+        assert_eq!(judge(Some(secs(300)), Some(true), fb), Judgement::Alive);
+        assert_eq!(judge(None, Some(true), fb), Judgement::Alive);
+        // Nobody holds the lock: the runner is gone.
+        assert_eq!(judge(Some(secs(6)), Some(false), fb), Judgement::Lost);
+        assert_eq!(judge(None, Some(false), fb), Judgement::Lost);
+        // Lock unknown: wait for the long fallback before giving up.
+        assert_eq!(judge(Some(secs(30)), None, fb), Judgement::Unsure);
+        assert_eq!(judge(Some(secs(61)), None, fb), Judgement::Lost);
+        assert_eq!(judge(None, None, fb), Judgement::Lost);
+    }
+
+    #[test]
+    fn the_runner_lock_is_visible_from_another_process() {
+        use std::os::fd::AsRawFd;
+        let d = std::env::temp_dir().join(format!("eng-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(
+            runner_lock_held(&d),
+            None,
+            "no lock file: cannot be checked"
+        );
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(d.join("runner.lock"))
+            .unwrap();
+        assert_eq!(runner_lock_held(&d), Some(false), "free");
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(runner_lock_held(&d), Some(true), "held by the runner");
+        drop(held);
+        assert_eq!(
+            runner_lock_held(&d),
+            Some(false),
+            "released when the runner exits"
+        );
+        fs::remove_dir_all(d).unwrap();
     }
 }

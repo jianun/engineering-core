@@ -191,7 +191,15 @@ fn acquire(c: &Project, p: &Path, id: &str, queue: Option<Duration>) -> Result<O
     let began = Instant::now();
     let mut shown: Option<Value> = None;
     loop {
-        let rows = all()?;
+        let mut rows = all()?;
+        // A run wrongly given up on may have finished since; adopt its result first.
+        if rows
+            .iter()
+            .any(|s| s["status"] == "uncertain" && s["termination_reason"] == "runner_lost")
+        {
+            reconcile_pending(&rows);
+            rows = all()?;
+        }
         unresolved(c, id, &rows)?;
         let me = created_key(&raw(id)?);
         let ahead: Vec<Value> = rows
@@ -533,6 +541,75 @@ fn record_failure(id: &str, error: &anyhow::Error) {
         }
     }
 }
+/// A run recorded `uncertain` because the runner's heartbeat went silent may in fact have
+/// finished: the runner writes `result.json` into the job's mailbox folder when it does. If
+/// that report is for this very run and carries the runner generation recorded in the job's
+/// request, adopt it and complete the log from the runner's copy. Anything else (a report for
+/// another run or generation, an unreadable one, or one that itself is uncertain) changes
+/// nothing. Returns whether the record was resolved.
+fn reconcile(id: &str) -> Result<bool> {
+    let p = dir(id)?;
+    let first = raw(id)?;
+    if first["status"] != "uncertain" || first["termination_reason"] != "runner_lost" {
+        return Ok(false);
+    }
+    let Some(channel) = first["channel"].as_str() else {
+        return Ok(false);
+    };
+    let job = Path::new(channel).join(id);
+    let (Ok(report), Ok(manifest)) = (
+        fs::read_to_string(job.join("result.json")),
+        fs::read(job.join("manifest.json")),
+    ) else {
+        return Ok(false);
+    };
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap_or_default();
+    let (Some(generation), true) = (manifest["generation"].as_str(), manifest["run_id"] == id)
+    else {
+        return Ok(false);
+    };
+    let outcome = crate::tmux_task::parse_v2(&report, id, generation, false);
+    if outcome.status == "uncertain" {
+        return Ok(false);
+    }
+    // Serialize with `eng recover` and other reconcilers; skip when someone else is at it.
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(p.join("recovery.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Ok(false);
+    }
+    let mut s = raw(id)?;
+    if s["status"] != "uncertain" {
+        return Ok(false);
+    }
+    if let Ok(mut full) = fs::read(job.join("build.log")) {
+        full.extend_from_slice(
+            b"\n[eng] late result adopted: the runner's heartbeat was lost while the job ran, but the job finished and the runner reported its result (this log is the runner's copy)\n",
+        );
+        crate::util::atomic_write(&p.join("output.log"), &full, 0o600)?;
+    }
+    s["status"] = json!(outcome.status);
+    s["exit_code"] = json!(outcome.exit_code);
+    s["termination_reason"] = json!(outcome.reason);
+    s["late_result"] = json!(true);
+    s["error"] = json!("result adopted: the runner's heartbeat was lost while the job ran; the job finished and the runner reported it");
+    s["child"] = Value::Null;
+    save(&p, &s)?;
+    Ok(true)
+}
+/// Resolve every `uncertain / runner_lost` run whose job has meanwhile reported a result.
+fn reconcile_pending(rows: &[Value]) {
+    for s in rows {
+        if s["status"] == "uncertain" && s["termination_reason"] == "runner_lost" {
+            if let Some(id) = s["id"].as_str() {
+                let _ = reconcile(id);
+            }
+        }
+    }
+}
 // Conservative recovery: only a remote acknowledgement or a record with no
 // spawn intent can be resolved automatically. Never signal an unverified PID.
 fn recover(id: &str) -> Result<Value> {
@@ -619,6 +696,9 @@ fn verdict(s: &Value) -> String {
         "timeout" => "TIMED OUT".into(),
         "cancelled" => "CANCELLED".into(),
         "recovered" => "RECOVERED (not a success)".into(),
+        "uncertain" if s["termination_reason"] == "runner_lost" => {
+            "UNCERTAIN - the runner's heartbeat was lost; the job may still be running or may have finished. It resolves itself once the runner reports a result; check `eng env status`, then `eng status ID` (or `eng recover ID`)".into()
+        }
         "uncertain" | "abandoned" => format!(
             "{} - termination not confirmed; new builds are blocked until checked (eng recover ID)",
             s["status"].as_str().unwrap_or("").to_uppercase()
@@ -791,10 +871,20 @@ fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
 /// `eng evidence [--format json]`: which configured task results cover the current code.
 pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
     let c = context::load(project)?;
-    let runs: Vec<Value> = all()?
+    let mut runs: Vec<Value> = all()?
         .into_iter()
         .filter(|s| s["project"] == json!(c.module))
         .collect();
+    if runs
+        .iter()
+        .any(|s| s["status"] == "uncertain" && s["termination_reason"] == "runner_lost")
+    {
+        reconcile_pending(&runs);
+        runs = all()?
+            .into_iter()
+            .filter(|s| s["project"] == json!(c.module))
+            .collect();
+    }
     let e = crate::evidence::evaluate(&c, &runs);
     if crate::util::json_format(args) || unsafe { libc::isatty(1) } != 1 {
         crate::util::print_json(&e)?;
@@ -910,6 +1000,10 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
         .unwrap_or(if action == "log" { 80 } else { 0 });
     match action {
         "recover" => {
+            if reconcile(name)? {
+                emit(&state(name)?, tail)?;
+                return Ok(0);
+            }
             emit(&recover(name)?, 0)?;
             Ok(0)
         }
@@ -990,6 +1084,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
                 .unwrap_or(20),
         ),
         "status" | "log" => {
+            let _ = reconcile(name);
             emit(&state(name)?, tail)?;
             Ok(0)
         }
@@ -1004,6 +1099,7 @@ pub fn dispatch(action: &str, project: &Path, args: &[String]) -> Result<i32> {
             Ok(0)
         }
         "wait" => {
+            let _ = reconcile(name);
             let start = Instant::now();
             let timeout = opt(args, "--timeout").map(str::parse::<u64>).transpose()?;
             loop {

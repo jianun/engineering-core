@@ -108,7 +108,7 @@ A separate **termination reason** says why the run ended:
 - `timeout`, `cancelled`
 - `orphaned`: processes outlived the command
 - `rejected`: the runner refused the request
-- `runner_lost`: the runner's heartbeat stopped
+- `runner_lost`: the runner is gone (its heartbeat is quiet and its lock is free). A quiet heartbeat alone never counts, because a heavy build can starve it; and a run recorded this way resolves itself when its job later reports a result for that run (`eng status`, `eng recover` or the next run adopts it)
 - `queue_timeout`: gave up waiting in the queue; nothing was started
 
 `exit_code` is only ever the program's own status.
