@@ -270,6 +270,109 @@ fn select_environment(module: &Path, args: &[String]) -> Result<Option<(String, 
     }
 }
 
+/// The `build` task: `--build-cmd`, `--build-script`, a script chosen from the candidates, or
+/// the commands of a recognized build system. Returns whether the test needs the build
+/// output (CMake's ctest does; cargo/gradle/maven tests build what they need).
+fn plan_build(
+    d: &Discovery,
+    env: &Option<(String, String)>,
+    args: &[String],
+    tasks: &mut Map<String, Value>,
+    rationale: &mut Vec<String>,
+) -> Result<bool> {
+    let build_cmd = opt(args, "--build-cmd");
+    let build_script = match opt(args, "--build-script") {
+        Some(_) if build_cmd.is_some() => {
+            bail!("--build-script and --build-cmd are mutually exclusive")
+        }
+        Some(s) => Some(s.to_owned()),
+        None if build_cmd.is_some() => None,
+        None if infer(d).is_none() => choose_script(d)?,
+        None => None,
+    };
+    if let Some(text) = build_cmd {
+        let (argv, place) = command_argv(d, env, args, text)?;
+        tasks.insert("build".into(), json!([argv]));
+        rationale.push(format!(
+            "build task runs `{text}` {place}; it is not treated as a test task"
+        ));
+    } else if let Some(s) = &build_script {
+        let argv = script_argv(d, s)?;
+        let place = if android::is_from_root(&argv) {
+            "from the AOSP root ($ANDROID_BUILD_TOP in the runner)"
+        } else {
+            "from the module directory"
+        };
+        tasks.insert("build".into(), json!([argv]));
+        rationale.push(format!(
+            "build task runs {s} {place}; it is not treated as a test task"
+        ));
+    } else if let Some((t, why)) = infer(d) {
+        *tasks = t.as_object().cloned().unwrap_or_default();
+        rationale.push(format!(
+            "build/test tasks inferred from {why}; review before trusting"
+        ));
+        return Ok(why == "CMakeLists.txt");
+    }
+    Ok(false)
+}
+
+/// A task given as `--NAME-cmd "COMMAND"` or `--NAME-script FILE` (the two exclude each
+/// other). Returns whether one was given.
+fn plan_task(
+    d: &Discovery,
+    env: &Option<(String, String)>,
+    args: &[String],
+    name: &str,
+    tasks: &mut Map<String, Value>,
+    rationale: &mut Vec<String>,
+) -> Result<bool> {
+    let (cmd_flag, script_flag) = (format!("--{name}-cmd"), format!("--{name}-script"));
+    let cmd = opt(args, &cmd_flag);
+    if cmd.is_some() && opt(args, &script_flag).is_some() {
+        bail!("{script_flag} and {cmd_flag} are mutually exclusive");
+    }
+    if let Some(text) = cmd {
+        let (argv, place) = command_argv(d, env, args, text)?;
+        tasks.insert(name.into(), json!([argv]));
+        rationale.push(format!("{name} task runs `{text}` {place}"));
+        Ok(true)
+    } else if let Some(s) = opt(args, &script_flag) {
+        tasks.insert(name.into(), json!([script_argv(d, s)?]));
+        rationale.push(format!("{name} task runs {s}"));
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Requirements between the tasks that were planned: test needs a build when it runs the
+/// build output, coverage needs the tests (it is reported, never part of the verdict).
+fn plan_requires(
+    tasks: &Map<String, Value>,
+    needs_build: bool,
+    rationale: &mut Vec<String>,
+) -> Map<String, Value> {
+    let mut requires = Map::new();
+    if needs_build && tasks.contains_key("build") && tasks.contains_key("test") {
+        requires.insert("test".into(), json!(["build"]));
+        rationale.push(
+            "test requires a verified build on the same code (it runs the build output); \
+             remove \"requires\" if your test builds by itself"
+                .into(),
+        );
+    }
+    if tasks.contains_key("coverage") && tasks.contains_key("test") {
+        requires.insert("coverage".into(), json!(["test"]));
+        rationale.push(
+            "coverage runs only after the tests are verified on the same code; it is reported \
+             next to the verdict and never changes it"
+                .into(),
+        );
+    }
+    requires
+}
+
 pub fn init(project: &Path, args: &[String]) -> Result<i32> {
     let d = discover(project)?;
     let cfg = d.module.join(".pi/engineering.json");
@@ -288,55 +391,9 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
     }
     let env = select_environment(&d.module, args)?;
     let mut tasks = Map::new();
-    let mut needs_build = false;
-    let build_cmd = opt(args, "--build-cmd");
-    let build_script = match opt(args, "--build-script") {
-        Some(_) if build_cmd.is_some() => {
-            bail!("--build-script and --build-cmd are mutually exclusive")
-        }
-        Some(s) => Some(s.to_owned()),
-        None if build_cmd.is_some() => None,
-        None if infer(&d).is_none() => choose_script(&d)?,
-        None => None,
-    };
-    if let Some(text) = build_cmd {
-        let (argv, place) = command_argv(&d, &env, args, text)?;
-        tasks.insert("build".into(), json!([argv]));
-        rationale.push(format!(
-            "build task runs `{text}` {place}; it is not treated as a test task"
-        ));
-    } else if let Some(s) = &build_script {
-        let argv = script_argv(&d, s)?;
-        let place = if android::is_from_root(&argv) {
-            "from the AOSP root ($ANDROID_BUILD_TOP in the runner)"
-        } else {
-            "from the module directory"
-        };
-        tasks.insert("build".into(), json!([argv]));
-        rationale.push(format!(
-            "build task runs {s} {place}; it is not treated as a test task"
-        ));
-    } else if let Some((t, why)) = infer(&d) {
-        // ctest runs the build output; cargo/gradle/maven tests build what they need.
-        needs_build = why == "CMakeLists.txt";
-        tasks = t.as_object().cloned().unwrap_or_default();
-        rationale.push(format!(
-            "build/test tasks inferred from {why}; review before trusting"
-        ));
-    }
-    let test_cmd = opt(args, "--test-cmd");
-    if test_cmd.is_some() && opt(args, "--test-script").is_some() {
-        bail!("--test-script and --test-cmd are mutually exclusive");
-    }
-    if let Some(text) = test_cmd {
-        let (argv, place) = command_argv(&d, &env, args, text)?;
-        tasks.insert("test".into(), json!([argv]));
-        rationale.push(format!("test task runs `{text}` {place}"));
-        needs_build = true;
-    } else if let Some(s) = opt(args, "--test-script") {
-        tasks.insert("test".into(), json!([script_argv(&d, s)?]));
-        needs_build = true;
-    }
+    let mut needs_build = plan_build(&d, &env, args, &mut tasks, &mut rationale)?;
+    needs_build |= plan_task(&d, &env, args, "test", &mut tasks, &mut rationale)?;
+    plan_task(&d, &env, args, "coverage", &mut tasks, &mut rationale)?;
     if tasks.is_empty() {
         bail!("no build system detected and no scripts found; pass --build-script FILE or --build-cmd \"COMMAND\"");
     }
@@ -356,13 +413,9 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
         let n: u64 = t.parse().context("--timeout expects seconds")?;
         config.insert("timeout_seconds".into(), json!(n));
     }
-    if needs_build && tasks.contains_key("build") && tasks.contains_key("test") {
-        config.insert("requires".into(), json!({"test": ["build"]}));
-        rationale.push(
-            "test requires a verified build on the same code (it runs the build output); \
-             remove \"requires\" if your test builds by itself"
-                .into(),
-        );
+    let requires = plan_requires(&tasks, needs_build, &mut rationale);
+    if !requires.is_empty() {
+        config.insert("requires".into(), Value::Object(requires));
     }
     config.insert("tasks".into(), Value::Object(tasks));
     let text = format!(

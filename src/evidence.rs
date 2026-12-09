@@ -99,38 +99,45 @@ pub fn created_key(s: &Value) -> (u64, String) {
     )
 }
 
-/// Tasks whose results decide the verdict; others (lint, coverage, ...) only matter when
-/// they fail, block or are still running.
+/// Tasks whose results decide the verdict; others (lint, ...) only matter when they
+/// fail, block or are still running.
 const GATING: &[&str] = &["build", "test"];
+/// Tasks that are reported next to the verdict but never change it (a coverage report
+/// describes the code; it does not decide whether the code is verified).
+const REPORT_ONLY: &[&str] = &["coverage"];
+
+/// Requirements of `task` that run `r` did not meet. Each required task needs a passed run
+/// on the very same code that was created before `r` (the dependent started after it
+/// finished, because runs of one environment are serialized in creation order) and whose
+/// own requirements were met, so a chain such as coverage -> test -> build holds all the
+/// way down. Requirement cycles are rejected when the configuration is validated.
+fn unmet_for(c: &Project, runs: &[Value], r: &Value, task: &str) -> Vec<String> {
+    c.data
+        .requires
+        .get(task)
+        .map(|req| {
+            req.iter()
+                .filter(|dep| {
+                    !runs.iter().any(|b| {
+                        b["task"] == dep.as_str()
+                            && b["status"] == "passed"
+                            && b["source_fingerprint"].is_string()
+                            && b["source_fingerprint"] == r["source_fingerprint"]
+                            && created_key(b) < created_key(r)
+                            && unmet_for(c, runs, b, dep).is_empty()
+                    })
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Classify the newest run of each configured task against the current fingerprint.
 /// `runs` is newest first.
 pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
     let now = fingerprint(c);
     let on_now = |r: &Value| now.is_some() && r["source_fingerprint"].as_str() == now.as_deref();
-    // Requirements a run did not meet: every required task needs a passed run on the very
-    // same code that was created before it (the dependent started after it finished,
-    // because runs of one environment are serialized in creation order).
-    let unmet_for = |r: &Value, task: &str| -> Vec<String> {
-        c.data
-            .requires
-            .get(task)
-            .map(|req| {
-                req.iter()
-                    .filter(|dep| {
-                        !runs.iter().any(|b| {
-                            b["task"] == dep.as_str()
-                                && b["status"] == "passed"
-                                && b["source_fingerprint"].is_string()
-                                && b["source_fingerprint"] == r["source_fingerprint"]
-                                && created_key(b) < created_key(r)
-                        })
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     let mut tasks = serde_json::Map::new();
     for name in c.data.task_names() {
         // Prefer the newest run on exactly the current code whose requirements are met (e.g.
@@ -140,7 +147,7 @@ pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
         let current: Vec<&Value> = of_task().filter(|r| on_now(r)).collect();
         let latest = current
             .iter()
-            .find(|r| unmet_for(r, &name).is_empty())
+            .find(|r| unmet_for(c, runs, r, &name).is_empty())
             .or(current.first())
             .copied()
             .or_else(|| of_task().next());
@@ -158,7 +165,7 @@ pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
                     _ => "blocked",
                 };
                 let unmet = if matches!(state, "verified" | "failed" | "blocked") {
-                    unmet_for(r, &name)
+                    unmet_for(c, runs, r, &name)
                 } else {
                     Vec::new()
                 };
@@ -174,9 +181,17 @@ pub fn evaluate(c: &Project, runs: &[Value]) -> Value {
         if let Some(req) = c.data.requires.get(&name) {
             row["requires"] = json!(req);
         }
+        if REPORT_ONLY.contains(&name.as_str()) {
+            row["report_only"] = json!(true);
+        }
         tasks.insert(name, row);
     }
-    let states: Vec<&str> = tasks.values().filter_map(|t| t["state"].as_str()).collect();
+    // Report-only tasks are shown but never decide, block or delay the verdict.
+    let states: Vec<&str> = tasks
+        .iter()
+        .filter(|(n, _)| !REPORT_ONLY.contains(&n.as_str()))
+        .filter_map(|(_, t)| t["state"].as_str())
+        .collect();
     let gating: Vec<&str> = GATING
         .iter()
         .filter_map(|g| tasks.get(*g).and_then(|t| t["state"].as_str()))
@@ -421,6 +436,50 @@ mod tests {
             ],
         );
         assert_eq!(e["verdict"], "failed");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn coverage_follows_the_chain_but_never_decides_the_verdict() {
+        let (d, c) = repo(
+            r#"{"tasks":{"build":[["b"]],"test":[["t"]],"coverage":[["c"]]},
+                "requires":{"test":["build"],"coverage":["test"]}}"#,
+        );
+        let now = fingerprint(&c).unwrap();
+        let b = run("b1", "build", "passed", 10, &now, Some(0));
+        let t = run("t1", "test", "passed", 20, &now, Some(0));
+        let cov = |status: &str, code: Option<i64>| run("c1", "coverage", status, 30, &now, code);
+        let coverage = |runs: &[Value]| {
+            let e = evaluate(&c, runs);
+            (
+                e["tasks"]["coverage"]["state"].as_str().unwrap().to_owned(),
+                e["verdict"].as_str().unwrap().to_owned(),
+                e["tasks"]["coverage"]["unmet"].clone(),
+            )
+        };
+        // Coverage needs the tests verified first.
+        let (st, _, unmet) = coverage(&[cov("passed", Some(0)), b.clone()]);
+        assert_eq!((st.as_str(), unmet), ("unmet", json!(["test"])));
+        // ...and the chain holds all the way down: a test that ran without a build is itself
+        // unmet, so coverage after it is unmet too.
+        assert_eq!(coverage(&[cov("passed", Some(0)), t.clone()]).0, "unmet");
+        // Full chain on the same code: verified, marked report-only.
+        let full = [cov("passed", Some(0)), t.clone(), b.clone()];
+        let (st, verdict, _) = coverage(&full);
+        assert_eq!((st.as_str(), verdict.as_str()), ("verified", "verified"));
+        assert_eq!(
+            evaluate(&c, &full)["tasks"]["coverage"]["report_only"],
+            true
+        );
+        assert!(evaluate(&c, &full)["tasks"]["build"]["report_only"].is_null());
+        // A coverage run that fails, is blocked or is still running does not change the verdict.
+        for (status, code) in [("failed", Some(1)), ("failed", Some(69)), ("running", None)] {
+            let (_, verdict, _) = coverage(&[cov(status, code), t.clone(), b.clone()]);
+            assert_eq!(verdict, "verified", "coverage {status} {code:?}");
+        }
+        // And a coverage report cannot make unverified code verified.
+        let only = evaluate(&c, &[cov("passed", Some(0))]);
+        assert_eq!(only["verdict"], "not_verified");
         fs::remove_dir_all(d).unwrap();
     }
 }
