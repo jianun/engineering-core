@@ -47,6 +47,7 @@ const WORKFLOW = `Workflow (classify the request first; classification never aut
 - A result counts only for the current code: any edit after a build invalidates it. workflow_status tells you which configured tasks cover the current code. A build script passing does not prove tests ran unless a test task ran. When a test task is configured, the code is verified only after build AND test are verified.
 - Run the tasks in dependency order: workflow_status shows a task as \`unmet\` when it needs another task verified on the same code first (usually test needs build); run the required task first, then the dependent one, each via task_start (wait for the first result before starting the second). A test that ran before the build on the same code does not count.
 - \`blocked\` (a task exited with code 69) means a prerequisite is unavailable, for example the test device is offline. It is NOT a code failure: report it, ask the engineer to restore the prerequisite, and do not change code or retry in a loop.
+- Coverage: if a \`coverage\` task is configured, run it ONLY when the engineer asks for coverage, never automatically after edits. Run the tasks in order (build, test, then coverage; coverage requires the test verified on the same code first), each via task_start. Coverage is reported next to the verdict and never changes it: add a separate "Coverage" line to your report (report generated / failed / blocked / unmet / stale / not run, with the run ID) and quote the coverage summary and report location from the result log.
 - Final report after changing code: what changed, then a "Verification" line per configured task taken from workflow_status: verified (run ID) / failed (run ID) / running (run ID) / blocked (say what is unavailable) / unmet (say what must run first) / not run / stale. Never call an uncertain or abandoned run a success, and never retry it automatically.`;
 
 export default function (pi: ExtensionAPI) {
@@ -151,7 +152,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // ---------------------------------------------------------------- verification evidence
-  type TaskEvidence = { state: string; run_id?: string; status?: string; exit_code?: number | null; unmet?: string[] };
+  type TaskEvidence = { state: string; run_id?: string; status?: string; exit_code?: number | null; unmet?: string[]; report_only?: boolean };
   type Evidence = { fingerprint: string | null; verdict: string; tasks: Record<string, TaskEvidence>; note: string };
   async function evidence(cwd: string, signal?: AbortSignal): Promise<Evidence | undefined> {
     const r = await pi.exec(cli, ['--project', cwd, 'evidence', '--format', 'json'], { signal }).catch(() => undefined);
@@ -159,7 +160,7 @@ export default function (pi: ExtensionAPI) {
     return engJson<Evidence>(r.stdout);
   }
   const describe = (e: Evidence) => Object.entries(e.tasks)
-    .map(([t, v]) => `${t}: ${v.state.replace('_', ' ')}${v.run_id ? ` (run ${v.run_id.slice(0, 8)})` : ''}${v.unmet?.length ? ` (needs ${v.unmet.join(', ')} verified first)` : ''}`).join('; ');
+    .map(([t, v]) => `${t}: ${v.state.replace('_', ' ')}${v.run_id ? ` (run ${v.run_id.slice(0, 8)})` : ''}${v.unmet?.length ? ` (needs ${v.unmet.join(', ')} verified first)` : ''}${v.report_only ? ' [report only]' : ''}`).join('; ');
 
   // Fingerprint of the code when the engineer's request arrived. If the code changed during
   // the request and no configured build covers the result, remind once before Pi settles.

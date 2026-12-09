@@ -80,11 +80,13 @@ Exit status: the test's own status; **69** device unavailable; **2** usage error
 
 ## Coverage
 
-A coverage report is a separate, optional task. Keep your existing script for it, and do not treat it as verification: `get_coverage.sh` reports a failing test only as a warning and still exits 0.
+Coverage is the third standard task: it is reported next to the verdict and is never part of it. Keep your existing script for it, and let `eng init` add it:
 
-```json
-"coverage": [["bash", "-c", "cd -- \"${ANDROID_BUILD_TOP:?...}\" && exec ./soa_proxy_unit_test.sh"]]
+```bash
+eng init --build-cmd '…' --test-cmd '…' --coverage-script soa_proxy_unit_test.sh
 ```
+
+This writes the task and `"requires": {"test": ["build"], "coverage": ["test"]}`, so coverage counts only after the device tests passed on the same code. That matters here: `get_coverage.sh` reports a failing test only as a warning and still exits 0, so on its own it would produce a report from a failing run. Run the three in order (`eng run build`, `eng run test`, `eng run coverage`); Pi does the same when you ask for coverage. The coverage script does its own `CLANG_COVERAGE=true` build, separate from `build`.
 
 ## Limits
 

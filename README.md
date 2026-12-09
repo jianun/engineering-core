@@ -117,6 +117,10 @@ A separate **termination reason** says why the run ended:
 
 A configured `test` task is part of the verdict: the code is verified only when `build` and `test` are both verified on the current code. If the test runs what the build produced, add `"requires": {"test": ["build"]}`: a test result then counts only if a build of the same code passed before it, so a test that ran against an old binary after an edit is shown as `unmet` instead of verified. A task that exits with **69** reports that a prerequisite is unavailable (for example the test device is offline): evidence shows `blocked`, and Pi reports it instead of changing code.
 
+### Coverage
+
+Coverage is the third standard task. It is reported next to the verdict and never part of it. `eng init ... --coverage-script FILE` (or `--coverage-cmd "…"`) writes `"requires": {"coverage": ["test"]}`, so coverage counts only after the tests were verified on the same code. `eng evidence` marks it `[report only]`; a failing or running coverage run does not change the verdict. Pi runs coverage only when you ask for it.
+
 ### Examples
 
 **CMake.** `ctest` runs what the build produced, so `eng init` writes the requirement for you:

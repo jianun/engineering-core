@@ -820,8 +820,13 @@ pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
                         format!("  (needs {} verified on this code first)", names.join(", "))
                     })
                     .unwrap_or_default();
+                let report = if r["report_only"] == json!(true) {
+                    "  [report only: not part of the verdict]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {name:<10} {:<14}{run}{needs}",
+                    "  {name:<10} {:<14}{run}{needs}{report}",
                     r["state"].as_str().unwrap_or("?")
                 );
             }

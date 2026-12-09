@@ -19,10 +19,11 @@ Setup and upgrade (`eng setup`), shared environments (`eng env attach`, protocol
 
 1. **Build queue** (done in the 1.5 line). A background run that finds the shared environment busy waits its turn (FIFO per contention domain) instead of failing; approval is re-verified when it starts; cancellation and a queue timeout apply while waiting.
 2. **Separate build and test tasks for AOSP modules.** A script that builds and runs coverage in one step is a `build` task, so tests are always reported "not run" (and `get_coverage.sh` hides failing tests: it exits 0). Step A (done): `requires` between tasks, test counts only after a build of the same code, exit 69 = blocked, stricter verdict. Step B (done): the core stays platform-neutral; `eng setup --profile android` provides a device-test helper (adb connect, device check, push, run, real exit status, exit 69 when the device is unavailable) staged into the environment, and `eng init --build-cmd/--test-cmd` build the tasks. Still open: detecting `cc_test` targets in `Android.bp` as a detector in `src/discovery/android.rs`, and running the script against a real device.
-3. **Failure summaries.** Give Pi the compiler, linker and test errors extracted from the full log, not only the last 40 lines.
-4. **Quick incremental task.** An optional `quick-build` task (for example `mm` for one module) for source-only changes.
-5. **Session approval.** Approve one exact plan once per Pi session. Off by default (design §10.4).
-6. **Model routing from live inventory** (design §12), instead of the hand-edited `routing.json`.
+3. **Coverage as the third standard task** (done): reported next to the verdict, never part of it; runs after the tests; Pi runs it only on request.
+4. **Failure summaries.** Give Pi the compiler, linker and test errors extracted from the full log, not only the last 40 lines.
+5. **Quick incremental task.** An optional `quick-build` task (for example `mm` for one module) for source-only changes.
+6. **Session approval.** Approve one exact plan once per Pi session. Off by default (design §10.4).
+7. **Model routing from live inventory** (design §12), instead of the hand-edited `routing.json`.
 
 ## Later, depending on need
 
