@@ -1,5 +1,9 @@
 //! `eng init`: read-only discovery, then one confirmed write of a minimal
 //! `.pi/engineering.json`. Markers are evidence, never authorization to execute.
+//! Platform-specific knowledge lives in sibling modules (`android`), not here.
+mod android;
+pub use android::aosp_root;
+
 use crate::{
     registry,
     util::{self, flag, opt, tilde},
@@ -17,8 +21,6 @@ const MARKERS: &[(&str, &str)] = &[
     ("Cargo.toml", "Rust (Cargo)"),
     ("CMakePresets.json", "CMake presets"),
     ("CMakeLists.txt", "CMake"),
-    ("Android.bp", "AOSP Soong module"),
-    ("Android.mk", "AOSP Make module"),
     ("gradlew", "Gradle wrapper"),
     ("build.gradle", "Gradle"),
     ("build.gradle.kts", "Gradle (Kotlin)"),
@@ -31,9 +33,8 @@ pub struct Discovery {
     pub repository: Option<PathBuf>,
     pub markers: Vec<(&'static str, &'static str)>,
     pub scripts: Vec<String>,
-    pub aosp_workspace: Option<PathBuf>,
-    /// Scripts at the AOSP root whose name matches the module name (e.g. soa-proxy ~ soa_proxy_unit_test.sh).
-    pub root_scripts: Vec<String>,
+    /// Set when the module is inside an AOSP checkout.
+    pub android: Option<android::Workspace>,
 }
 
 fn shell_scripts(dir: &Path) -> Vec<String> {
@@ -50,23 +51,11 @@ fn shell_scripts(dir: &Path) -> Vec<String> {
     v.sort();
     v
 }
-fn normalized(s: &str) -> String {
-    s.to_ascii_lowercase().replace('-', "_")
-}
-
-/// Bounded ancestor walk for an AOSP checkout (`.repo` + `build/envsetup.sh`); never scans the tree.
-pub fn aosp_root(module: &Path) -> Option<PathBuf> {
-    module
-        .ancestors()
-        .take(16)
-        .find(|p| p.join(".repo").is_dir() && p.join("build/envsetup.sh").is_file())
-        .map(Path::to_path_buf)
-}
-
 pub fn discover(module: &Path) -> Result<Discovery> {
     let module = module.canonicalize()?;
     let markers = MARKERS
         .iter()
+        .chain(android::MARKERS.iter())
         .copied()
         .filter(|(f, _)| module.join(f).exists())
         .collect();
@@ -80,37 +69,14 @@ pub fn discover(module: &Path) -> Result<Discovery> {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| PathBuf::from(s.trim_end()));
-    // Bounded ancestor walk for an AOSP checkout; never scans the tree.
-    let aosp_workspace = aosp_root(&module);
-    let key = module
-        .file_name()
-        .map(|n| normalized(&n.to_string_lossy()))
-        .unwrap_or_default();
-    let root_scripts = match &aosp_workspace {
-        Some(w) if key.len() >= 3 && w != &module => shell_scripts(w)
-            .into_iter()
-            .filter(|n| normalized(n).contains(&key))
-            .collect(),
-        _ => Vec::new(),
-    };
+    let android = android::detect(&module);
     Ok(Discovery {
         module,
         repository,
         markers,
         scripts,
-        aosp_workspace,
-        root_scripts,
+        android,
     })
-}
-
-fn run_script(dir_rel: &Path, name: &str, executable: bool) -> String {
-    let q = crate::runtime::quote;
-    let target = dir_rel.join(name).to_string_lossy().into_owned();
-    if executable {
-        format!("./{}", target.trim_start_matches("./"))
-    } else {
-        format!("bash {}", q(&target))
-    }
 }
 
 /// Build-task argv for a script. Scripts inside the module run from the module.
@@ -119,8 +85,8 @@ fn run_script(dir_rel: &Path, name: &str, executable: bool) -> String {
 fn script_argv(d: &Discovery, given: &str) -> Result<Vec<String>> {
     let module = &d.module;
     let mut tried = vec![module.join(given)];
-    if let Some(w) = &d.aosp_workspace {
-        tried.push(w.join(given));
+    if let Some(w) = &d.android {
+        tried.push(w.root.join(given));
     }
     let full = tried
         .iter()
@@ -128,7 +94,7 @@ fn script_argv(d: &Discovery, given: &str) -> Result<Vec<String>> {
         .with_context(|| {
             format!(
                 "script {given} not found in the module{}",
-                if d.aosp_workspace.is_some() {
+                if d.android.is_some() {
                     " or at the AOSP root"
                 } else {
                     ""
@@ -136,11 +102,6 @@ fn script_argv(d: &Discovery, given: &str) -> Result<Vec<String>> {
             )
         })?;
     let executable = fs::metadata(&full)?.permissions().mode() & 0o111 != 0;
-    let name = full
-        .file_name()
-        .context("script without name")?
-        .to_string_lossy()
-        .into_owned();
     if let Ok(rel) = full.strip_prefix(module) {
         let rel = rel.to_string_lossy().into_owned();
         return Ok(if executable {
@@ -149,37 +110,19 @@ fn script_argv(d: &Discovery, given: &str) -> Result<Vec<String>> {
             vec!["bash".into(), rel]
         });
     }
-    match &d.aosp_workspace {
-        Some(w) if full.starts_with(w) => {
-            let dir_rel = full
-                .parent()
-                .and_then(|p| p.strip_prefix(w).ok())
-                .unwrap_or(Path::new(""));
-            let cd_sub = if dir_rel.as_os_str().is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " && cd -- {}",
-                    crate::runtime::quote(&dir_rel.to_string_lossy())
-                )
-            };
-            let run = run_script(Path::new(""), &name, executable);
-            Ok(vec![
-                "bash".into(),
-                "-c".into(),
-                // The :? message must not contain quotes or braces: inside "${...}" bash would parse them.
-                format!("cd -- \"${{ANDROID_BUILD_TOP:?is not set - run lunch in the runner shell, then eng env attach again}}\"{cd_sub} && exec {run}"),
-            ])
-        }
-        _ => bail!(
-            "script {given} must be inside the module{}",
-            if d.aosp_workspace.is_some() {
-                " or the AOSP checkout"
-            } else {
-                ""
-            }
-        ),
-    }
+    d.android
+        .as_ref()
+        .and_then(|w| w.script_from_root(&full, executable))
+        .with_context(|| {
+            format!(
+                "script {given} must be inside the module{}",
+                if d.android.is_some() {
+                    " or the AOSP checkout"
+                } else {
+                    ""
+                }
+            )
+        })
 }
 
 /// Inferred tasks for well-known build systems. AOSP modules are never inferred.
@@ -191,7 +134,7 @@ fn infer(d: &Discovery) -> Option<(Value, &'static str)> {
             "Cargo.toml",
         ));
     }
-    if has("CMakeLists.txt") && !has("Android.bp") && !has("Android.mk") {
+    if has("CMakeLists.txt") && !android::is_module(&d.markers) {
         return Some((
             json!({"build": [["cmake", "-S", ".", "-B", "build"], ["cmake", "--build", "build"]],
                             "test": [["ctest", "--test-dir", "build", "--output-on-failure"]]}),
@@ -228,13 +171,8 @@ fn choose_script(d: &Discovery) -> Result<Option<String>> {
         .iter()
         .map(|s| (s.clone(), format!("{s}  (module; runs from the module)")))
         .collect();
-    if let Some(w) = &d.aosp_workspace {
-        for s in &d.root_scripts {
-            cands.push((
-                w.join(s).display().to_string(),
-                format!("{s}  (AOSP root; runs from $ANDROID_BUILD_TOP)"),
-            ));
-        }
+    if let Some(w) = &d.android {
+        cands.extend(w.candidates());
     }
     if cands.is_empty() {
         return Ok(None);
@@ -258,6 +196,55 @@ fn choose_script(d: &Discovery) -> Result<Option<String>> {
         .get(i.wrapping_sub(1))
         .map(|c| Some(c.0.clone()))
         .context("no such script")
+}
+
+/// Runtime path of a helper script staged in environment `env` (see `eng env stage`).
+fn helper_path(env: &str, name: &str) -> Result<String> {
+    if !registry::helper_name_ok(name) {
+        bail!("invalid helper name {name:?}");
+    }
+    let (p, _, _) = registry::load(env)?;
+    let (Some(host), Some(runtime)) = (p.shared_dir.as_deref(), p.runtime_shared_dir.as_deref())
+    else {
+        bail!("environment {env} has no mailbox, so it cannot hold helper scripts");
+    };
+    if !Path::new(host).join("bin").join(name).is_file() {
+        bail!(
+            "helper {name} is not staged in environment {env}; put it in {} and run `eng env stage {env}`",
+            tilde(&registry::helpers_dir()?)
+        );
+    }
+    Ok(format!("{runtime}/bin/{name}"))
+}
+
+/// Argument list for `--build-cmd` / `--test-cmd`. The text is split like a shell would
+/// (quotes only, no expansion). A first word `helper:NAME` runs a helper script staged in
+/// the selected environment with bash. In an AOSP checkout the command runs from
+/// `$ANDROID_BUILD_TOP`, as when typed in the lunch'ed shell, unless `--from-module`.
+fn command_argv(
+    d: &Discovery,
+    env: &Option<(String, String)>,
+    args: &[String],
+    text: &str,
+) -> Result<(Vec<String>, &'static str)> {
+    let mut words = shlex::split(text)
+        .filter(|w| !w.is_empty() && !w[0].is_empty() && !w.iter().any(|x| x.contains('\0')))
+        .context("empty or badly quoted command")?;
+    if let Some(helper) = words[0].strip_prefix("helper:") {
+        let (name, _) = env
+            .as_ref()
+            .context("`helper:` needs a registered environment; run `eng env attach NAME` first")?;
+        let path = helper_path(name, helper)?;
+        words.splice(0..1, ["bash".to_owned(), path]);
+    }
+    if d.android.is_some() && !flag(args, "--from-module") {
+        Ok((
+            android::command_from_root(&words),
+            "from the AOSP root ($ANDROID_BUILD_TOP in the runner)",
+        ))
+    } else {
+        Ok((words, "from the module directory"))
+    }
 }
 
 fn select_environment(module: &Path, args: &[String]) -> Result<Option<(String, String)>> {
@@ -296,22 +283,31 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
     for (m, what) in &d.markers {
         rationale.push(format!("found {m} ({what})"));
     }
-    if let Some(w) = &d.aosp_workspace {
-        rationale.push(format!(
-            "AOSP workspace at {} (build commands are not inferred)",
-            tilde(w)
-        ));
+    if let Some(w) = &d.android {
+        rationale.push(w.rationale());
     }
+    let env = select_environment(&d.module, args)?;
     let mut tasks = Map::new();
     let mut needs_build = false;
+    let build_cmd = opt(args, "--build-cmd");
     let build_script = match opt(args, "--build-script") {
+        Some(_) if build_cmd.is_some() => {
+            bail!("--build-script and --build-cmd are mutually exclusive")
+        }
         Some(s) => Some(s.to_owned()),
+        None if build_cmd.is_some() => None,
         None if infer(&d).is_none() => choose_script(&d)?,
         None => None,
     };
-    if let Some(s) = &build_script {
+    if let Some(text) = build_cmd {
+        let (argv, place) = command_argv(&d, &env, args, text)?;
+        tasks.insert("build".into(), json!([argv]));
+        rationale.push(format!(
+            "build task runs `{text}` {place}; it is not treated as a test task"
+        ));
+    } else if let Some(s) = &build_script {
         let argv = script_argv(&d, s)?;
-        let place = if argv.len() == 3 && argv[1] == "-c" {
+        let place = if android::is_from_root(&argv) {
             "from the AOSP root ($ANDROID_BUILD_TOP in the runner)"
         } else {
             "from the module directory"
@@ -328,14 +324,22 @@ pub fn init(project: &Path, args: &[String]) -> Result<i32> {
             "build/test tasks inferred from {why}; review before trusting"
         ));
     }
-    if let Some(s) = opt(args, "--test-script") {
+    let test_cmd = opt(args, "--test-cmd");
+    if test_cmd.is_some() && opt(args, "--test-script").is_some() {
+        bail!("--test-script and --test-cmd are mutually exclusive");
+    }
+    if let Some(text) = test_cmd {
+        let (argv, place) = command_argv(&d, &env, args, text)?;
+        tasks.insert("test".into(), json!([argv]));
+        rationale.push(format!("test task runs `{text}` {place}"));
+        needs_build = true;
+    } else if let Some(s) = opt(args, "--test-script") {
         tasks.insert("test".into(), json!([script_argv(&d, s)?]));
         needs_build = true;
     }
     if tasks.is_empty() {
-        bail!("no build system detected and no scripts found; pass --build-script FILE");
+        bail!("no build system detected and no scripts found; pass --build-script FILE or --build-cmd \"COMMAND\"");
     }
-    let env = select_environment(&d.module, args)?;
     let mut config = Map::new();
     if let Some((name, rt)) = &env {
         config.insert("environment".into(), json!(name));
@@ -434,7 +438,7 @@ mod tests {
         }
         let disc = discover(&m).unwrap();
         assert_eq!(
-            disc.root_scripts,
+            disc.android.as_ref().unwrap().scripts,
             vec!["soa_proxy_unit_test.sh"],
             "only name-matching root scripts are suggested"
         );

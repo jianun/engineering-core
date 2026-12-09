@@ -9,8 +9,8 @@ step clippy;     cargo clippy --locked --all-targets --all-features -- -D warnin
 step tests;      cargo test --locked --all-targets
 step smoke;      bash tests/runner-smoke.sh
 step shellcheck
-if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh tests/runner-smoke.sh
-else npx -y shellcheck@3.1.0 scripts/*.sh tests/runner-smoke.sh; fi   # 3.1.0 bundles ShellCheck 0.11.0, as on CI
+if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh profiles/*/helpers/*.sh tests/runner-smoke.sh
+else npx -y shellcheck@3.1.0 scripts/*.sh profiles/*/helpers/*.sh tests/runner-smoke.sh; fi   # 3.1.0 bundles ShellCheck 0.11.0, as on CI
 step extension;  (cd extensions && { [[ -d node_modules ]] || npm ci --no-audit --no-fund; } && npm run -s check)
 step release;    cargo build --locked --release
 printf '\nAll release checks passed.\n'
