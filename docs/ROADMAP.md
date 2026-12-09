@@ -1,6 +1,6 @@
 # Engineering Core roadmap
 
-Status after **v1.5.1** (a fix release for the runner-lost false positive, see CHANGELOG). The v1.4 design (`docs/Engineering-Core-v1.4-Design.md`) is implemented except the follow-ups listed below. This file records what comes next and the decisions still open. Priorities change with use; the order inside each section is the intended order.
+Status after **v1.5.2** (fix releases for the runner-lost and runner-stale false positives, see CHANGELOG). The v1.4 design (`docs/Engineering-Core-v1.4-Design.md`) is implemented except the follow-ups listed below. This file records what comes next and the decisions still open. Priorities change with use; the order inside each section is the intended order.
 
 ## Shipped in 1.5.0
 

@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "engineering-core"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "anyhow",
  "libc",

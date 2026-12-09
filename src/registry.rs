@@ -346,20 +346,28 @@ pub fn runner_state(shared: &Path) -> (&'static str, Value) {
                 && !e.path().join("result.json").exists()
         })
     });
-    let state = match (ready.trim().is_empty(), age) {
+    // A quiet heartbeat alone is not "stale": a heavy build can starve it for tens of seconds
+    // while the runner is alive. The runner's lock (held for its whole life) decides.
+    let quiet = age.is_none_or(|a| a > Duration::from_secs(5));
+    let lock = if !ready.trim().is_empty() && quiet {
+        crate::tmux_task::runner_lock_held(shared)
+    } else {
+        None
+    };
+    let alive = matches!(
+        crate::tmux_task::judge(age, lock, Duration::ZERO),
+        crate::tmux_task::Judgement::Alive
+    );
+    let state = match (ready.trim().is_empty(), alive) {
         (true, _) => "stopped",
-        (false, Some(a)) if a <= Duration::from_secs(5) => {
-            if busy {
-                "busy"
-            } else {
-                "ready"
-            }
-        }
+        (false, true) if busy => "busy",
+        (false, true) => "ready",
         _ => "stale",
     };
     (
         state,
-        json!({"runner_pid": ready.trim(), "heartbeat_age_ms": age.map(|a| a.as_millis() as u64)}),
+        json!({"runner_pid": ready.trim(), "heartbeat_age_ms": age.map(|a| a.as_millis() as u64),
+               "lock": match lock { Some(true) => "held", Some(false) => "free", None => "not checked" }}),
     )
 }
 
@@ -1018,5 +1026,60 @@ mod tests {
         assert_eq!(c.map(Path::new("/a/b/c")).unwrap().1, "/deep/c");
         assert_eq!(c.map(Path::new("/a/x")).unwrap().1, "/w/x");
         assert!(c.map(Path::new("/z")).is_none());
+    }
+
+    #[test]
+    fn a_quiet_heartbeat_with_a_held_lock_is_alive_not_stale() {
+        use std::os::fd::AsRawFd;
+        let d = std::env::temp_dir().join(format!("eng-rs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        let state = || runner_state(&d);
+        assert_eq!(state().0, "stopped", "no runner registered");
+        fs::write(d.join("ready"), "4242\n").unwrap();
+        let hb = d.join("heartbeat");
+        fs::write(&hb, "").unwrap();
+        assert_eq!(state().0, "ready", "fresh heartbeat");
+        // The heartbeat goes quiet for a minute (a heavy build starving the runner).
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&hb)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(d.join("runner.lock"))
+            .unwrap();
+        assert_eq!(
+            state().0,
+            "stale",
+            "quiet and nobody holds the lock: the runner is gone"
+        );
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let (st, info) = state();
+        assert_eq!(
+            (st, info["lock"].as_str()),
+            ("ready", Some("held")),
+            "quiet but alive"
+        );
+        // A claimed job without a result makes it busy.
+        fs::create_dir_all(d.join("0123456789abcdef0123456789abcdef")).unwrap();
+        fs::write(d.join("0123456789abcdef0123456789abcdef/claimed"), "").unwrap();
+        assert_eq!(state().0, "busy");
+        drop(lock);
+        // The lock is released when the last copy of the open file goes away. A child forked by a
+        // parallel test thread holds one until it execs, so wait (briefly) instead of expecting
+        // the release to be instant.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while state().0 != "stale" && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state().0, "stale", "the runner died: its lock is free");
+        fs::remove_dir_all(d).unwrap();
     }
 }

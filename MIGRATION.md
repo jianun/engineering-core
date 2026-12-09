@@ -1,5 +1,9 @@
 # Migration
 
+## From 1.5.1 (or 1.5.0) to 1.5.2
+
+Reinstall (`cargo install --locked --path . --force`); nothing else is needed. Do not run `eng env attach` because of a `stale` report during a long build: with 1.5.2 `stale` means the runner is really gone. See the 1.5.1 note below for runs left `uncertain` by earlier versions.
+
 ## From 1.5.0 to 1.5.1
 
 Reinstall (`cargo install --locked --path . --force`); nothing else is needed. A run that 1.5.0 recorded as `uncertain` / `runner_lost` although its build finished is resolved by `eng status ID` (or `eng recover ID`, or simply the next run): the runner's own report of the job is adopted. If its job really never reported (the runner or the container died), it stays `uncertain` and still needs investigation.
