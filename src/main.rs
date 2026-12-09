@@ -20,9 +20,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{env, path::PathBuf, process::ExitCode};
 
-const HELP: &str = "eng 1.4.0 — engineering control plane for Pi
-
-Setup (once per machine / environment / module):
+const HELP_BODY: &str = "Setup (once per machine / environment / module):
   eng setup [--dry-run] [--upgrade]           install scripts, Pi extension, policies, AGENTS block
   eng env attach NAME [--container C]          connect a build container whose terminal already ran envsetup/lunch (prints one command to run there)
   eng init [--environment NAME] [--build-script FILE] [--test-script FILE] [--dry-run] [--yes]
@@ -39,6 +37,14 @@ Daily:
   eng route POLICY ROLE RISK ; eng route-advanced POLICY TASK_JSON
 
 Global option: --project PATH (default: current directory).";
+
+/// Help text with the version of this build.
+fn help() -> String {
+    format!(
+        "eng {} — engineering control plane for Pi\n\n{HELP_BODY}",
+        bootstrap::VERSION
+    )
+}
 
 fn context_json(project: &std::path::Path) -> Result<Value> {
     let c = context::load(project)?;
@@ -194,7 +200,7 @@ fn run() -> Result<i32> {
     let rest = &args[(i + 1).min(args.len())..];
     match action {
         "--help" | "-h" | "help" => {
-            println!("{HELP}");
+            println!("{}", help());
             Ok(0)
         }
         "--version" => {
@@ -302,7 +308,7 @@ fn run() -> Result<i32> {
         "run" | "start" | "status" | "log" | "cancel" | "list" | "wait" | "recover" | "worker" => {
             task::dispatch(action, &project, rest)
         }
-        _ => bail!("unknown command: {action}\n\n{HELP}"),
+        _ => bail!("unknown command: {action}\n\n{}", help()),
     }
 }
 fn main() -> ExitCode {

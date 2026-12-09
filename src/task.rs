@@ -827,7 +827,7 @@ pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
                 };
                 println!(
                     "  {name:<10} {:<14}{run}{needs}{report}",
-                    r["state"].as_str().unwrap_or("?")
+                    r["state"].as_str().unwrap_or("?").replace('_', " ")
                 );
             }
         }

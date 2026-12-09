@@ -1,6 +1,6 @@
-# Engineering Core 1.4.0 candidate — getting started
+# Engineering Core 1.5.0 — user guide
 
-Implements phases A, B, C and E of `docs/Engineering-Core-v1.4-Design.md` in part. The "Status" section at the end lists what is still missing.
+From setup to daily use. The "Status" section at the end lists what is still missing; `docs/ROADMAP.md` lists what comes next.
 
 ## Four steps
 
@@ -137,7 +137,7 @@ New tools: `engineering_init` (proposes the configuration and writes it only aft
 
 Verified here: `cargo test` covers unit tests plus integration tests for setup idempotence and preservation, init discovery, and an end-to-end shared runner. That test runs two modules in one environment, inheriting exports, mapping workdirs, using selectors, enforcing busy serialization and invalidating trust when the profile changes. It uses a host runner; real Docker and Tmux attach have not been run here. The Pi extension type-checks against Pi 1.8 SDK types.
 
-The Android device-test script is tested against a fake `adb` (a folder acting as the device), not against hardware; run it on a real device before relying on it.
+The Android device-test script ran the soa-proxy unit tests on a real device (717 tests, arm64); the automated tests drive it against a fake `adb` (a folder acting as the device).
 
 Housekeeping: `eng history clean --keep 20 --dry-run`, then without `--dry-run`.
 

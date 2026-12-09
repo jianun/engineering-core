@@ -92,4 +92,4 @@ This writes the task and `"requires": {"test": ["build"], "coverage": ["test"]}`
 
 - It runs the plain (non-coverage) test binary. Switching between a plain and a `CLANG_COVERAGE=true` build changes build flags and can trigger a rebuild; that cost is yours to judge.
 - Native gtest binaries only. Tests that need `atest`/Tradefed are out of scope.
-- The script is tested against a fake `adb`, not hardware. Try it on a real device before relying on it, and report differences.
+- Verified on a real device (soa-proxy, arm64, `10.1.0.10:5555`, 717 tests through the `phoenix` runner) and, in the automated tests, against a fake `adb`. Other devices, ABIs or adb versions may differ; please report differences.
