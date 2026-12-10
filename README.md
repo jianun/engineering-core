@@ -183,7 +183,8 @@ CI (`.github/workflows/ci.yml`) runs the same gate on Linux, plus an information
 
 - [Migration from 1.3.x](MIGRATION.md)
 - [Other AI agents (MCP)](docs/agents/mcp.md) and [writing an agent adapter](docs/agents/adapters.md)
+- [Installation guide](docs/INSTALL.md)
 - [User guide](docs/USER-GUIDE.md)
-- [Design specification](docs/Engineering-Core-v1.4-Design.md)
+- [Detailed design](docs/DESIGN.md) (the original [v1.4 specification](docs/Engineering-Core-v1.4-Design.md) is kept for history)
 - [Changelog](CHANGELOG.md)
 - Earlier release notes: `docs/V1.3.*.md`, `docs/BETA*.md`, `docs/BASELINE-UPGRADE.md`

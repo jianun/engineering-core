@@ -1,6 +1,6 @@
-# Engineering Core 1.5.0 — user guide
+# Engineering Core 1.5.x — user guide
 
-From setup to daily use. The "Status" section at the end lists what is still missing; `docs/ROADMAP.md` lists what comes next.
+From setup to daily use. Installation, upgrading and troubleshooting are in [INSTALL.md](INSTALL.md); how it works is in [DESIGN.md](DESIGN.md). The "Status" section at the end lists what is still missing; `docs/ROADMAP.md` lists what comes next.
 
 ## Four steps
 
@@ -125,6 +125,24 @@ A background run (`eng start`, Pi's `task_start`) that finds the project, build 
 
 A run can end `uncertain` with reason `runner_lost` when the runner disappears during a job (its heartbeat is quiet **and** its lock `runner.lock` is free). The job's processes may still be running, so the environment stays blocked. If the runner is in fact alive, or the job later reports a result for that very run and runner generation, `eng status ID`, `eng recover ID`, `eng evidence` and the next run adopt the result by themselves (`late_result: true`, the log is completed from the runner's copy). A quiet heartbeat alone never makes a run lost: a heavy build can starve the heartbeat for tens of seconds while the runner is alive, and the host then keeps waiting and says so in the log. `ENG_RUNNER_LOST_SECS` (default 60) is the silence after which a runner whose lock cannot be checked counts as lost. `eng env status` and the check before each run use the same rule: a quiet heartbeat with the lock held is `busy` (a job runs) or `ready`, not `stale`; `stale` means the runner is gone. `eng env status --format json` shows `runner.lock` (`held`, `free` or `not checked`).
 
+## Using an AI agent
+
+Three ways to work, all backed by the same engine, approval and evidence rules:
+
+| You use | Setup | How tasks and results reach the agent |
+|---|---|---|
+| a terminal | nothing | `eng run build`, `eng start test --follow`, `eng evidence` |
+| Pi | `eng setup` | the extension adds project context every turn, asks you before builds, and pushes results into the conversation |
+| OpenCode (or another MCP client) | `eng agent install opencode` | the agent calls `eng` tools over MCP; it starts a task with `task_start` and polls `task_wait` (at most 55 s per call) |
+
+Day to day with OpenCode: open it in a configured module and ask for the change. The agent reads the project context from the server's instructions, edits, then runs `task_start build` and `task_wait` until it ends, and reports passed / failed / blocked / not run with the evidence. Things worth knowing:
+
+- Trust stays yours. Agents are told never to run `eng trust`; after a script change you review with `eng preview build` and run `eng trust` yourself.
+- Ask OpenCode's `permission` settings to prompt before `task_start`, `task_run` and `task_cancel` if you want a confirmation step like Pi's.
+- `eng agent status` shows whether the integration is current; `eng agent uninstall opencode` removes exactly what was added.
+- `eng mcp --read-only` (register it with `eng agent install opencode --read-only`) lets an agent look but not start anything.
+- Reference: [agents/mcp.md](agents/mcp.md); adding another agent: [agents/adapters.md](agents/adapters.md).
+
 ## Pi integration
 
 Each turn, the extension adds an `engineering_core` section to the system prompt. It contains the project, the environment readiness, the configured tasks, the trust state and the workflow policy: classify the request, plan, edit within scope, verify with the configured tasks, use at most three repair attempts, and report passed / failed / blocked / not run. If the directory has no configuration, the section tells the model to offer `engineering_init`. If the configuration is invalid, the section reports the diagnostic and disables engineering execution. This is guidance, not enforcement. The CLI still enforces trust, approval digests and locks independently.
@@ -143,4 +161,4 @@ The Android device-test script ran the soa-proxy unit tests on a real device (71
 
 Housekeeping: `eng history clean --keep 20 --dry-run`, then without `--dry-run`.
 
-Still missing from the design: three-way AGENTS merge, and a recovery journal for interrupted upgrades.
+Still missing from the design: three-way AGENTS merge, and a recovery journal for interrupted upgrades. See [ROADMAP.md](ROADMAP.md).
