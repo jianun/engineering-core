@@ -50,11 +50,19 @@ pub fn doctor(c: &Project) -> Result<()> {
     if ready.trim().is_empty() {
         bail!("invalid runner registration");
     }
-    let age = fs::metadata(dir.join("heartbeat"))?.modified()?.elapsed()?;
-    if age > Duration::from_secs(5) {
-        bail!("runner heartbeat stale or runner busy");
+    // A quiet heartbeat alone proves nothing (a heavy build starves it); the runner's lock does.
+    let age = fs::metadata(dir.join("heartbeat"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    match judge(age, runner_lock_held(&dir), lost_fallback()) {
+        Judgement::Alive => Ok(()),
+        Judgement::Unsure => bail!("runner heartbeat is quiet and its lock cannot be checked; the runner may be busy or gone"),
+        Judgement::Lost => match &c.environment {
+            Some(n) => bail!("Runner for environment {n} is gone (its heartbeat is quiet and its lock is free); reattach with `eng env attach {n}`"),
+            None => bail!("runner is gone (its heartbeat is quiet and its lock is free); start it again in the terminal where your build setup (envsetup/lunch) is done"),
+        },
     }
-    Ok(())
 }
 /// Heartbeat silence after which the host starts to doubt the runner and checks its lock.
 const HEARTBEAT_QUIET: Duration = Duration::from_secs(5);
@@ -525,6 +533,12 @@ mod tests {
         );
         assert_eq!(runner_lock_held(&d), Some(true), "held by the runner");
         drop(held);
+        // Released when the last copy of the open file goes away. A child forked by a parallel
+        // test thread holds one until it execs, so wait (briefly) instead of expecting it at once.
+        let end = Instant::now() + Duration::from_secs(5);
+        while runner_lock_held(&d) != Some(false) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             runner_lock_held(&d),
             Some(false),

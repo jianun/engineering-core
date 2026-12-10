@@ -238,7 +238,7 @@ fn runner_lost_before_start_executes_nothing_and_reattach_recovers() {
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        err.contains("stale") || err.contains("not running"),
+        err.contains("is gone") || err.contains("not running"),
         "{err}"
     );
     // Neither failure blocks the environment: re-attaching from the shell fixes it.
@@ -277,8 +277,26 @@ fn a_starved_runner_is_not_declared_lost_and_the_run_completes() {
     let runner = runner_pid(&mailbox);
     signal("-STOP", runner);
     let t0 = Instant::now();
+    let mut checked = false;
     while t0.elapsed() < Duration::from_secs(18) {
         thread::sleep(Duration::from_millis(500));
+        if !checked && t0.elapsed() > Duration::from_secs(8) {
+            // Frozen for longer than the quiet limit: the environment is busy, not stale, and
+            // the preflight check agrees (Pi and `eng env status` told the engineer to re-attach).
+            checked = true;
+            let env: Value =
+                serde_json::from_str(&s.ok(&ws, &["env", "status", "phx", "--format", "json"]))
+                    .unwrap();
+            assert_eq!(
+                (
+                    env["data"]["state"].as_str(),
+                    env["data"]["runner"]["lock"].as_str()
+                ),
+                (Some("busy"), Some("held")),
+                "{env}"
+            );
+            s.ok(&m, &["doctor"]);
+        }
         let st = s.status(&m, &id);
         assert_eq!(
             st["status"],
