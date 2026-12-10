@@ -24,6 +24,7 @@ Setup and upgrade (`eng setup`), shared environments (`eng env attach`, protocol
 
 ## Next: daily-use features (v1.6)
 
+0. **Multiple AI agents.** `eng mcp` (a shared MCP server) is done; next an adapter framework (`eng agent list|install|status|uninstall`) with Pi as the first adapter and OpenCode as the second (MCP registration in the `mcp.<name>` shape, managed instruction block, verified with `opencode mcp list`), a "how to write an adapter" page, and moving the Pi extension onto the shared instructions. Other agents (Claude Code, Codex, ...) are later adapters; the engine and the MCP server do not change for them. Optional later: an OpenCode plugin for auto-reported results, hooks that block raw build commands.
 1. **Failure summaries.** Give Pi (and `eng status`/`eng log`) the compiler, linker and failed-test errors extracted from the full log, not only the last 40 lines. Generic patterns in the core; platform-specific ones (Soong, ninja) in a profile. When nothing is found, fall back to the tail.
 2. **`cc_test` discovery** for AOSP modules: a detector in `src/discovery/android.rs` that offers the test targets from `Android.bp` to `eng init`.
 3. **Quick incremental task.** An optional `quick-build` task (for example `mm` for one module) for source-only changes.

@@ -152,6 +152,10 @@ pg_isready -q -h localhost || { echo "database not reachable" >&2; exit 69; }
 
 Check the effect with `eng evidence`: a test that was run before any build of the current code shows `unmet`, a test never run shows `not run`, and build then test on the same code gives the verdict `verified`.
 
+## Other AI agents (MCP)
+
+`eng mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server that gives any MCP-capable agent (OpenCode, Claude Code, Codex, …) the same tools as the Pi extension: project context, `workflow_status`, `task_start`/`task_run`/`task_wait`/`task_status`/`task_log`/`task_cancel`, `task_plan`, `engineering_init`. The engine, `eng trust` and the evidence rules are the same for every agent; `eng mcp --read-only` offers only tools that cannot start or change anything, and `eng context --prompt` prints the agent instructions for a project. Differences from Pi (results are polled with `task_wait`, approval is the client's permission prompt) and registration steps for OpenCode (verified with 2.2.5) and Claude Code are in [docs/agents/mcp.md](docs/agents/mcp.md).
+
 ## Platform profiles
 
 The core knows nothing about adb, `mm` or other platform tools. Platform specifics are optional **profiles** made of helper scripts: `eng setup --profile NAME` installs them into `~/.config/engineering-core/helpers/`, and `eng env attach|register|stage` copies helpers into the environment (private, under your checkout, covered by the approval) so tasks can run them with `helper:NAME`. Available profile: [android](docs/profiles/android.md), a device-test script that returns the test's real exit status and exit 69 when the device is unavailable. You can add your own helpers to the same directory.
@@ -178,6 +182,7 @@ CI (`.github/workflows/ci.yml`) runs the same gate on Linux, plus an information
 ## Documentation
 
 - [Migration from 1.3.x](MIGRATION.md)
+- [Other AI agents (MCP)](docs/agents/mcp.md)
 - [User guide](docs/USER-GUIDE.md)
 - [Design specification](docs/Engineering-Core-v1.4-Design.md)
 - [Changelog](CHANGELOG.md)
