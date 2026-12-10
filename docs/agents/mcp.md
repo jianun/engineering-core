@@ -49,6 +49,8 @@ Run selectors are a full run ID, a unique prefix of at least 8 characters, or `l
 
 ## Registering the server
 
+**Recommended: `eng agent install opencode`** (see [adapters.md](adapters.md)). It writes the configuration entry without disturbing the rest of your file, adds the instruction block, keeps backups, and asks OpenCode whether the server connects. The manual steps below are what it does.
+
 **OpenCode** (verified with OpenCode 2.2.5: `opencode mcp list` shows `✓ eng connected`). Put the server under `mcp.<name>` in `opencode.json`/`opencode.jsonc`, in the project or in `~/.config/opencode/`:
 
 ```json

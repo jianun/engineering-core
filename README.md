@@ -154,7 +154,7 @@ Check the effect with `eng evidence`: a test that was run before any build of th
 
 ## Other AI agents (MCP)
 
-`eng mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server that gives any MCP-capable agent (OpenCode, Claude Code, Codex, …) the same tools as the Pi extension: project context, `workflow_status`, `task_start`/`task_run`/`task_wait`/`task_status`/`task_log`/`task_cancel`, `task_plan`, `engineering_init`. The engine, `eng trust` and the evidence rules are the same for every agent; `eng mcp --read-only` offers only tools that cannot start or change anything, and `eng context --prompt` prints the agent instructions for a project. Differences from Pi (results are polled with `task_wait`, approval is the client's permission prompt) and registration steps for OpenCode (verified with 2.2.5) and Claude Code are in [docs/agents/mcp.md](docs/agents/mcp.md).
+`eng mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server that gives any MCP-capable agent (OpenCode, Claude Code, Codex, …) the same tools as the Pi extension: project context, `workflow_status`, `task_start`/`task_run`/`task_wait`/`task_status`/`task_log`/`task_cancel`, `task_plan`, `engineering_init`. The engine, `eng trust` and the evidence rules are the same for every agent; `eng mcp --read-only` offers only tools that cannot start or change anything, and `eng context --prompt` prints the agent instructions for a project. `eng agent install opencode` wires it into OpenCode (verified with 2.2.5): the MCP server entry in your `opencode.jsonc` (comments and other servers untouched), a managed instruction block, backups, and a check with `opencode mcp list`; `eng agent list|status|uninstall` complete it. Differences from Pi (results are polled with `task_wait`, approval is the client's permission prompt) are in [docs/agents/mcp.md](docs/agents/mcp.md); adding another agent means one adapter file ([docs/agents/adapters.md](docs/agents/adapters.md)).
 
 ## Platform profiles
 
@@ -182,7 +182,7 @@ CI (`.github/workflows/ci.yml`) runs the same gate on Linux, plus an information
 ## Documentation
 
 - [Migration from 1.3.x](MIGRATION.md)
-- [Other AI agents (MCP)](docs/agents/mcp.md)
+- [Other AI agents (MCP)](docs/agents/mcp.md) and [writing an agent adapter](docs/agents/adapters.md)
 - [User guide](docs/USER-GUIDE.md)
 - [Design specification](docs/Engineering-Core-v1.4-Design.md)
 - [Changelog](CHANGELOG.md)
