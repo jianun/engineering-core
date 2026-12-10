@@ -1,4 +1,5 @@
 mod advanced_model;
+mod agents;
 mod bootstrap;
 mod config;
 mod context;
@@ -36,6 +37,7 @@ Daily:
   eng evidence [--format json]                 which build/test results cover the current code
   eng context ; eng config show|explain [--format json] ; eng validate|doctor [--format json]
   eng agents status|diff|install|upgrade [--global] [--dry-run]
+  eng agent list|install|status|uninstall ID     wire eng into an AI agent (opencode, pi): MCP server + instructions
   eng mcp [--read-only] [--list-tools]           MCP server (stdio) for MCP-capable agents; eng context --prompt prints the project's agent instructions
   eng route POLICY ROLE RISK ; eng route-advanced POLICY TASK_JSON
 
@@ -216,6 +218,7 @@ fn run() -> Result<i32> {
         "history" => task::history(&project, rest),
         "evidence" => task::evidence(&project, rest),
         "agents" => bootstrap::agents(&project, rest),
+        "agent" => agents::run(&project, rest),
         "mcp" if util::flag(rest, "--list-tools") => {
             println!(
                 "{}",

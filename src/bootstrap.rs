@@ -33,6 +33,8 @@ const MODELS: &str = include_str!("../config/models.example.json");
 const ROUTING: &str = include_str!("../config/routing.example.json");
 pub const GLOBAL_AGENTS: &str = include_str!("../templates/agents/global.AGENTS.md");
 pub const PROJECT_AGENTS: &str = include_str!("../templates/agents/project.AGENTS.md");
+/// Instruction block for agents that reach eng through MCP (their tool names differ from Pi's).
+pub const MCP_AGENTS: &str = include_str!("../templates/agents/mcp.AGENTS.md");
 
 /// Optional profiles: helper scripts for one platform, installed on request
 /// (`eng setup --profile NAME`) so the core stays platform-neutral.
@@ -58,6 +60,14 @@ struct Asset {
     dest: PathBuf,
     body: &'static str,
     mode: u32,
+}
+
+fn pi_extension_asset() -> Result<Asset> {
+    Ok(Asset {
+        dest: util::pi_agent_dir()?.join("extensions/engineering-core.ts"),
+        body: EXTENSION,
+        mode: 0o644,
+    })
 }
 
 fn assets() -> Result<Vec<Asset>> {
@@ -299,6 +309,122 @@ pub fn project_agents(module: &Path, dry: bool, upgrade: bool) -> Result<String>
     Ok(format!("{action:<10} {} {note}", tilde(&path)))
 }
 
+// ---------------------------------------------------------------- building blocks for agent adapters
+
+/// Carry out the planned `action` for one asset and record it in the manifest.
+fn apply_asset(a: &Asset, action: &str, manifest: &mut Value) -> Result<()> {
+    let key = a.dest.display().to_string();
+    match action {
+        "install" => atomic_write(&a.dest, a.body.as_bytes(), a.mode)?,
+        "upgrade" => {
+            backup(&a.dest)?;
+            atomic_write(&a.dest, a.body.as_bytes(), a.mode)?;
+        }
+        "proposal" => atomic_write(
+            Path::new(&format!("{key}.eng-new")),
+            a.body.as_bytes(),
+            a.mode,
+        )?,
+        _ => {}
+    }
+    if matches!(action, "install" | "upgrade" | "current") {
+        manifest["assets"][&key] = json!({"shipped": sha(a.body.as_bytes()), "installed": sha(a.body.as_bytes()), "version": VERSION});
+    }
+    Ok(())
+}
+
+/// What installing `body` as the managed block of `path` would do (upgrade semantics: an
+/// unmodified older block is replaced, a locally edited one gets a proposal file).
+pub(crate) fn block_plan(path: &Path, body: &str) -> Result<(&'static str, String)> {
+    agents_plan(path, body, &load_manifest(), true)
+}
+
+pub(crate) fn block_apply(path: &Path, body: &str, action: &str) -> Result<()> {
+    let mut manifest = load_manifest();
+    agents_apply(path, body, action, &mut manifest)?;
+    save_manifest(&mut manifest)
+}
+
+/// Whether `path` contains a managed block.
+pub(crate) fn block_present(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|t| find_block(&t).is_some())
+}
+
+/// Remove the managed block from `path`, keeping every other byte (a backup is kept). The file
+/// is deleted when nothing else is left in it. Returns whether a block was there.
+pub(crate) fn block_remove(path: &Path) -> Result<bool> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(false);
+    };
+    let Some((start, end, _)) = find_block(&text) else {
+        return Ok(false);
+    };
+    backup(path)?;
+    let mut head = text[..start].to_owned();
+    while head.ends_with("\n\n") {
+        head.pop();
+    }
+    let out = format!("{head}{}", &text[end..]);
+    if out.trim().is_empty() {
+        fs::remove_file(path)?;
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        atomic_write(path, out.as_bytes(), mode)?;
+    }
+    let mut manifest = load_manifest();
+    if let Some(o) = manifest["agents"].as_object_mut() {
+        o.remove(&path.display().to_string());
+    }
+    save_manifest(&mut manifest)?;
+    Ok(true)
+}
+
+/// The Pi integration: the extension file and the global AGENTS block.
+pub(crate) struct PiItem {
+    pub what: &'static str,
+    pub path: PathBuf,
+    pub action: &'static str,
+    pub note: String,
+}
+
+pub(crate) fn pi_plan() -> Result<Vec<PiItem>> {
+    let manifest = load_manifest();
+    let ext = pi_extension_asset()?;
+    let (action, note) = asset_plan(&ext, &manifest, true)?;
+    let mut items = vec![PiItem {
+        what: "extension",
+        path: ext.dest,
+        action,
+        note,
+    }];
+    let agents = util::pi_agent_dir()?.join("AGENTS.md");
+    let (action, note) = agents_plan(&agents, GLOBAL_AGENTS, &manifest, true)?;
+    items.push(PiItem {
+        what: "instructions",
+        path: agents,
+        action,
+        note,
+    });
+    Ok(items)
+}
+
+/// Carry out `pi_plan`: the same code path as `eng setup` for the Pi parts.
+pub(crate) fn pi_apply() -> Result<()> {
+    let mut manifest = load_manifest();
+    let ext = pi_extension_asset()?;
+    let (action, _) = asset_plan(&ext, &manifest, true)?;
+    apply_asset(&ext, action, &mut manifest)?;
+    let agents = util::pi_agent_dir()?.join("AGENTS.md");
+    let (action, _) = agents_plan(&agents, GLOBAL_AGENTS, &manifest, true)?;
+    agents_apply(&agents, GLOBAL_AGENTS, action, &mut manifest)?;
+    if action == "current" {
+        manifest["agents"][agents.display().to_string()] =
+            json!({"base": sha(GLOBAL_AGENTS.trim().as_bytes()), "version": VERSION});
+    }
+    save_manifest(&mut manifest)
+}
+
 // ---------------------------------------------------------------- dependency checks
 
 fn dependencies() -> Vec<(&'static str, bool, &'static str)> {
@@ -344,24 +470,8 @@ pub fn setup(args: &[String]) -> Result<i32> {
     }
     for a in all_assets {
         let (action, note) = asset_plan(&a, &manifest, upgrade)?;
-        let key = a.dest.display().to_string();
         if !dry {
-            match action {
-                "install" => atomic_write(&a.dest, a.body.as_bytes(), a.mode)?,
-                "upgrade" => {
-                    backup(&a.dest)?;
-                    atomic_write(&a.dest, a.body.as_bytes(), a.mode)?;
-                }
-                "proposal" => atomic_write(
-                    Path::new(&format!("{key}.eng-new")),
-                    a.body.as_bytes(),
-                    a.mode,
-                )?,
-                _ => {}
-            }
-            if matches!(action, "install" | "upgrade" | "current") {
-                manifest["assets"][&key] = json!({"shipped": sha(a.body.as_bytes()), "installed": sha(a.body.as_bytes()), "version": VERSION});
-            }
+            apply_asset(&a, action, &mut manifest)?;
         }
         lines.push(Line {
             action,
