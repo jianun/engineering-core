@@ -868,8 +868,9 @@ fn queue_wait(action: &str, args: &[String]) -> Result<Option<Duration>> {
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
 }
-/// `eng evidence [--format json]`: which configured task results cover the current code.
-pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
+/// Verification evidence of the project at `project`: which configured tasks cover the
+/// current code. Runs given up on as lost whose job reported meanwhile are resolved first.
+pub fn evidence_value(project: &Path) -> Result<Value> {
     let c = context::load(project)?;
     let mut runs: Vec<Value> = all()?
         .into_iter()
@@ -885,7 +886,12 @@ pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
             .filter(|s| s["project"] == json!(c.module))
             .collect();
     }
-    let e = crate::evidence::evaluate(&c, &runs);
+    Ok(crate::evidence::evaluate(&c, &runs))
+}
+
+/// `eng evidence [--format json]`: which configured task results cover the current code.
+pub fn evidence(project: &Path, args: &[String]) -> Result<i32> {
+    let e = evidence_value(project)?;
     if crate::util::json_format(args) || unsafe { libc::isatty(1) } != 1 {
         crate::util::print_json(&e)?;
     } else {

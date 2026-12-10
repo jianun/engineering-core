@@ -8,8 +8,10 @@ mod docker_task;
 mod environment;
 mod evidence;
 mod inputs;
+mod mcp;
 mod migrate;
 mod model;
+mod prompt;
 mod registry;
 mod runtime;
 mod task;
@@ -34,6 +36,7 @@ Daily:
   eng evidence [--format json]                 which build/test results cover the current code
   eng context ; eng config show|explain [--format json] ; eng validate|doctor [--format json]
   eng agents status|diff|install|upgrade [--global] [--dry-run]
+  eng mcp [--read-only] [--list-tools]           MCP server (stdio) for MCP-capable agents; eng context --prompt prints the project's agent instructions
   eng route POLICY ROLE RISK ; eng route-advanced POLICY TASK_JSON
 
 Global option: --project PATH (default: current directory).";
@@ -46,7 +49,7 @@ fn help() -> String {
     )
 }
 
-fn context_json(project: &std::path::Path) -> Result<Value> {
+pub(crate) fn context_json(project: &std::path::Path) -> Result<Value> {
     let c = context::load(project)?;
     let mut v = serde_json::to_value(&c)?;
     v["tasks"] = json!(c.data.task_names());
@@ -213,6 +216,17 @@ fn run() -> Result<i32> {
         "history" => task::history(&project, rest),
         "evidence" => task::evidence(&project, rest),
         "agents" => bootstrap::agents(&project, rest),
+        "mcp" if util::flag(rest, "--list-tools") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&mcp::list_tools(util::flag(rest, "--read-only")))?
+            );
+            Ok(0)
+        }
+        "mcp" => mcp::serve(mcp::Options {
+            read_only: util::flag(rest, "--read-only"),
+            project: project.canonicalize().unwrap_or(project.clone()),
+        }),
         "config" => config_cmd(&project, rest),
         "route-advanced" => {
             let path = PathBuf::from(args.get(i + 1).context("missing policy path")?);
@@ -268,6 +282,11 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         "env" => registry::dispatch(&project, rest),
+        "context" if util::flag(rest, "--prompt") => {
+            // The text an agent integration injects: project facts plus the workflow rules.
+            println!("{}", prompt::section(&project, &prompt::GENERIC));
+            Ok(0)
+        }
         "context" => {
             util::print_json_pretty(&context_json(&project)?)?;
             Ok(0)
