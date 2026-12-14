@@ -81,6 +81,8 @@ A **profile** is an optional set of helper scripts shipped with eng: `eng setup 
 
 `eng trust` binds the exact configuration, the environment profile and the contents of every file a task refers to directly (listed as `trust_inputs` in `eng preview`). Editing such a script requires trusting again. Files those scripts call are not covered.
 
+**Skipping the Pi approval prompt.** By default the Pi adapter asks before it starts a task. A project can opt out for chosen tasks with `"auto_approve": ["build", "test"]` in `.pi/engineering.json` (only `build`, `test`, `lint` and `coverage` are honored; coverage still runs only when you ask for it). The key is part of the configuration, so it takes effect only after `eng trust`; editing it later makes the project untrusted again. The configuration digest, the trust check and the runner checks are unchanged. Reload Pi after updating the extension.
+
 ## Is the current code verified?
 
 `eng evidence` shows, per configured task, whether a result covers the code as it is now: a run counts only if it started on exactly the current source state (Git HEAD, uncommitted changes and new files in the module, excluding the build root). Editing anything makes earlier results stale. Pi uses the same information (`workflow_status`), includes it in its final report, and is reminded once if it changed code without a covering build. Outside Git the state is `unknown`.

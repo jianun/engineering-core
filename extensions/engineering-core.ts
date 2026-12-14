@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Engineering Core Pi adapter. The Rust `eng` CLI is authoritative for configuration,
@@ -33,7 +33,7 @@ function runVerdict(s: { status?: string; exit_code?: number }): string {
   return (s.status ?? 'unknown').toUpperCase();
 }
 const text = (t: string, details: Record<string, unknown> = {}) => ({ content: [{ type: 'text' as const, text: t }], details });
-type Ctx = { cwd: string; hasUI: boolean; ui: { confirm(title: string, message: string): Promise<boolean> } };
+type Ctx = { cwd: string; hasUI: boolean; ui: { confirm(title: string, message: string): Promise<boolean>; notify?(message: string, type?: 'info' | 'warning' | 'error'): void } };
 type EngContext = {
   module: string; environment?: string | null; tasks: string[]; trusted: boolean; runtime: string; timeout_seconds: number;
   environment_status?: { state: string; container?: unknown } | null;
@@ -208,10 +208,23 @@ export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------- approval
   // Show the exact expanded commands and bind the approval to the digest from the same plan.
   // The worker refuses to run if the configuration or environment profile changed afterwards.
+  // Opt-in per project: `"auto_approve": ["build", "test"]` in .pi/engineering.json skips the prompt for
+  // those tasks. Only build, test, lint and coverage can be listed. The key is part of the configuration digest, so
+  // `plan` fails (not trusted) when it was edited after `eng trust`; the engineer enabled it by trusting.
+  function autoApproved(planJson: string, task: string): boolean {
+    if (!['build', 'test', 'lint', 'coverage'].includes(task)) return false;
+    try {
+      const cwd = JSON.parse(planJson).cwd;
+      if (typeof cwd !== 'string') return false;
+      const list = JSON.parse(readFileSync(join(cwd, '.pi', 'engineering.json'), 'utf8')).auto_approve;
+      return Array.isArray(list) && list.includes(task);
+    } catch { return false; }
+  }
   async function approve(title: string, task: string, signal: AbortSignal | undefined, ctx: Ctx) {
     const plan = await pi.exec(cli, ['--project', ctx.cwd, 'plan', task], { signal });
     let digest: string | undefined; try { const d = JSON.parse(plan.stdout).digest; if (typeof d === 'string' && /^[0-9a-f]{64}$/.test(d)) digest = d; } catch { digest = undefined; /* invalid plan JSON: reported below */ }
     if (plan.code !== 0 || !digest) return { error: text(out(plan) || 'Invalid plan', { exitCode: plan.code }) };
+    if (autoApproved(plan.stdout, task)) { if (ctx.hasUI) ctx.ui.notify?.(`${task}: auto-approved by auto_approve in .pi/engineering.json`, 'info'); return { digest }; }
     if (!ctx.hasUI || !await ctx.ui.confirm(title, plan.stdout.trim())) return { error: text('Not approved') };
     return { digest };
   }
