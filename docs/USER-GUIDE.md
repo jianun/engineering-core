@@ -1,4 +1,4 @@
-# Engineering Core 1.5.x — user guide
+# Engineering Core 1.6 — user guide
 
 From setup to daily use. Installation, upgrading and troubleshooting are in [INSTALL.md](INSTALL.md); how it works is in [DESIGN.md](DESIGN.md). The "Status" section at the end lists what is still missing; `docs/ROADMAP.md` lists what comes next.
 
@@ -134,7 +134,7 @@ Three ways to work, all backed by the same engine, approval and evidence rules:
 | You use | Setup | How tasks and results reach the agent |
 |---|---|---|
 | a terminal | nothing | `eng run build`, `eng start test --follow`, `eng evidence` |
-| Pi | `eng setup` | the extension adds project context every turn, asks you before builds, and pushes results into the conversation |
+| Pi | `eng setup` | the extension adds project context every turn, asks you before builds (unless the project sets `auto_approve`, see "What approval covers"), and pushes results into the conversation |
 | OpenCode (or another MCP client) | `eng agent install opencode` | the agent calls `eng` tools over MCP; it starts a task with `task_start` and polls `task_wait` (at most 55 s per call) |
 
 Day to day with OpenCode: open it in a configured module and ask for the change. The agent reads the project context from the server's instructions, edits, then runs `task_start build` and `task_wait` until it ends, and reports passed / failed / blocked / not run with the evidence. Things worth knowing:

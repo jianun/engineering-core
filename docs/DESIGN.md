@@ -49,6 +49,7 @@ Persistent state is files only: no daemon, no database. Concurrency control is `
 | `tasks` | map name → list of commands; a command is an argument list or a text split like a shell (quotes only) |
 | `requires` | map task → tasks that must be verified on the same code first; cycles are rejected |
 | `timeout_seconds` | budget for the whole task (default 900) |
+| `auto_approve` | Pi only: tasks whose start skips Pi's confirmation prompt (`build`, `test`, `lint`, `coverage`); read by the extension, not by the engine |
 | `workspace`, `build_root` | module-relative roots (defaults `.` and `build`) |
 | `runtime` / `execution` | v1.3.7 inline runtime (host, docker, tmux, runner), accepted for compatibility |
 
@@ -70,7 +71,7 @@ When approval is checked:
 
 What approval does not do: prove the scripts are safe, cover files they call, or isolate them. It proves *the thing you reviewed is the thing that runs*.
 
-Human gates by front end: Pi confirms every build, cancellation, configuration write and model switch in its own dialog; MCP agents rely on the client's permission prompts plus `eng trust`. Neither ever runs `eng trust`, `eng env attach` or Docker lifecycle commands.
+Human gates by front end: Pi confirms every build, cancellation, configuration write and model switch in its own dialog, except tasks a project lists in `auto_approve` (only `build`, `test`, `lint`, `coverage` are honored; the key lives in `.pi/engineering.json`, so it is part of the digest: adding or editing it makes the project untrusted until the engineer runs `eng trust`, and the extension falls back to the prompt when the plan or the key cannot be read; this removes only Pi's dialog, not the trust, digest or runner checks); MCP agents rely on the client's permission prompts plus `eng trust`. Neither ever runs `eng trust`, `eng env attach` or Docker lifecycle commands.
 
 ## 5. The run engine (`task.rs`)
 
