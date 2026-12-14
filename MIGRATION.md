@@ -1,5 +1,9 @@
 # Migration
 
+## From 1.5.x to 1.6.0
+
+Reinstall (`cargo install --locked --path . --force`); nothing else is needed. The Pi extension and the managed AGENTS block are unchanged in this release (`eng setup --dry-run` reports them as current), so Pi users do nothing; the runner protocol, configuration format, trust records and run history are unchanged, so do not re-attach or re-trust because of this upgrade. To use another agent, see `eng agent install opencode` (docs/INSTALL.md section 6).
+
 ## From 1.5.1 (or 1.5.0) to 1.5.2
 
 Reinstall (`cargo install --locked --path . --force`); nothing else is needed. Do not run `eng env attach` because of a `stale` report during a long build: with 1.5.2 `stale` means the runner is really gone. See the 1.5.1 note below for runs left `uncertain` by earlier versions.

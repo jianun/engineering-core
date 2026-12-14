@@ -1,6 +1,12 @@
 # Engineering Core roadmap
 
-Status after **v1.5.2** (fix releases for the runner-lost and runner-stale false positives, see CHANGELOG). The v1.4 design (`docs/Engineering-Core-v1.4-Design.md`) is implemented except the follow-ups listed below. This file records what comes next and the decisions still open. Priorities change with use; the order inside each section is the intended order.
+Status after **v1.6.0** (agent layer and documentation; 1.5.1 and 1.5.2 were fix releases for the runner-lost and runner-stale false positives, see CHANGELOG). The v1.4 design (`docs/Engineering-Core-v1.4-Design.md`) is implemented except the follow-ups listed below. This file records what comes next and the decisions still open. Priorities change with use; the order inside each section is the intended order.
+
+## Shipped in 1.6.0
+
+- **Agent-neutral tool server:** `eng mcp [--read-only]` exposes the engine over MCP (12 tools, 8 read-only); `eng context --prompt` is the shared per-project agent instruction text.
+- **Adapters:** `eng agent list|install|status|uninstall` with Pi and OpenCode adapters; a comment-preserving JSONC patcher; adding an agent is one file (docs/agents/adapters.md).
+- **Documentation:** docs/INSTALL.md, docs/DESIGN.md (current design), agent usage in the user guide.
 
 ## Shipped in 1.5.0
 

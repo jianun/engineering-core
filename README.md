@@ -1,4 +1,4 @@
-# Engineering Core 1.5.0
+# Engineering Core 1.6.0
 
 Engineering Core is a local control plane for AI-assisted development with [Pi](https://github.com/earendil-works). Pi reads requirements and edits code. Engineering Core (`eng`) resolves the project, runs the configured builds and tests in the right environment, records evidence, and enforces approval. The main use case is an AOSP C++ module built in an existing Docker container whose build environment was set up interactively (`source build/envsetup.sh && lunch …`). Plain host projects (Cargo, CMake, Gradle, Maven) work too.
 
@@ -163,7 +163,7 @@ The core knows nothing about adb, `mm` or other platform tools. Platform specifi
 ## Safety model
 
 - **Approval scope.** Approval (`eng trust`) binds the exact configuration, the environment profile, and the contents of every file a task runs directly (listed as `trust_inputs`). Changing any of them requires approval again. Files those scripts call are not covered.
-- **Pi needs your confirmation** for every build, cancellation, configuration write and model switch. It never runs `eng trust`, `eng env attach`, Docker lifecycle commands or SDK setup by itself.
+- **Pi needs your confirmation** for every build, cancellation, configuration write and model switch, unless a project opts out for chosen tasks with `"auto_approve"` in `.pi/engineering.json` (build, test, lint, coverage only; part of the approved configuration, so enabling it requires `eng trust`). It never runs `eng trust`, `eng env attach`, Docker lifecycle commands or SDK setup by itself.
 - **Fail-closed.**
   - Missing acknowledgements, corrupt state or unconfirmed termination are never reported as success and are never retried automatically.
   - Docker cancellation is not considered proven just because the client was killed.
